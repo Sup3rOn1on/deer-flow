@@ -1,6 +1,27 @@
 # 动销规格图案包 · 进度
 
-[Last Updated: 2026-12-04]
+[Last Updated: 2026-12-15]
+
+## 2026-12-15 19:44 规格图改用 mooya 5:6 扩图出血（`.pod-specpack-wip`，`engine: spec_pack`）
+
+- **起因**：用户要简化流程：高清图案放 5:6 画板正中 85% 保守扩图（4K），再按四个规格直接带 4 cm 出血裁切交图，不再拉伸、镜像出血。mooya 侧 test-run `20261215-blanket-spec-outpaint-probe`（gate pass）、服务接口 `POST /api/service/v1/spec-pack` 19:16 上 5175（见 mooya `feature-plans/blanket-spec-outpaint/`）。
+- **改动**：`mooya.Client.spec_pack`（回 ZIP 字节 + `X-Spec-Pack` 头）；`size_packs` 新引擎 `spec_pack`、method `spec`（「5:6 扩图后带出血裁切」）、`make_spec_pack` / `check_spec`（四张、文件名按成品从小到大、只存不压、尺寸与读数一致、含出血比例、出血像素与 `bleed.pixels` 差 ≤1）/ `spec_reason`、`spec_timeout`（缺省 1800 秒）；`_build`：spec 引擎直接存 mooya 的包，失败照旧隔 3 分钟重试、第 3 次按拉伸 + 镜像出血兜底，记下的 spec 判定不沿用（每次向 mooya 要，mooya 按内容缓存不再付费）；`method_text` 写「四边各 4 cm 出血（扩图画面）」；doctor「规格图做法」写明并要求 `bleed_cm` > 0；样例加 `spec_timeout_seconds`。人工 `--method` 照旧走拉伸 / 裁切几何。
+- **测试**：新增 8 个（新动销存 mooya 包 + 卡片 + status / 人工 / `--force` / dry-run / doctor、失败重试与兜底、等 mooya 不占连接、OSS 失败重试再要、5 种坏包、出血 0 拒做）；假 mooya `/spec-pack`（`spec_pack_reply` 同 mooya 几何）。副本全量在跑（上线时还没跑完，用户要求先上线）。
+- **上线**：底稿 `.pod-specpack-base` = 19:20 的线上，上线前核对线上 = 底稿；19:44:36 拷入 6 个文件（先临时名再 `command mv -f`），拷后线上 = 副本。备份 `/work/backups/pod-blanket-skill-20261215-194435-before-specpack.tgz`。19:45 线上 `podflow.yaml` 的 `temu.listed.sizes.engine` 改 `spec_pack`（备份 `podflow.yaml.bak-20261215-specpack`）。人设没改。
+- **读回**：doctor「规格图做法」ok（客户端 deerflow、4 cm、1800 秒）。JUHP2923 直接调 `make_spec_pack`（不写库不上传）：298 秒，四张 4722x6144 / 4989x6144 / 5120x6082 / 4667x6144，出血 228 / 185 / 154 / 118 px，144 / 117 / 98 / 75 DPI，核对通过；包 49.9 MB（`backend/.deer-flow/tmp-specpack-JUHP2923.zip`）。已出过包的款 `--dry-run` 仍沿用记下的叠线判定（老包不回头重做），新动销的款走 spec。
+- **注意**：包约 50 MB，超过飞书文件 30 MB 上限，卡片不再附压缩包，写「超过飞书文件上限不直接发，点『规格图案』下载」。自带边框的图案扩图可能加一圈装饰，挑出来用 `--method` 人工重出。
+- **回退**：`podflow.yaml` 的 `engine` 改回 `crop_line_fit`，下一分钟生效；或解开上面的备份。
+- **待看**：下一款真实新动销的四张图、卡片那行、包大小。
+
+## 2026-12-10 17:57 出血做法改成镜像外扩（`.pod-mirror-wip`）+ 109 款老包补 3 cm 镜像出血
+
+- **起因**：用户看了出血前老包的复查页后，要求把线上出血做法从「边框沿法线拉开」改成「镜像外扩」，并给挑出的 109 款老包补 3 cm 镜像出血（尺寸按英寸写，按工厂尺寸表 1 英寸 = 2.5 cm 换算）。
+- **改动**：`bleed.py` 换成镜像外扩（每条边外贴一条以边线为轴翻过去的镜像，四角两向都翻，原图整张不动；与 numpy `pad(mode="symmetric")` 逐像素相同；去掉量边框带 `band_depth` / `bands`，`info` 只剩 `bleed_px`；出血超过原图边长报错）；`bleed.text`、`doctor`「设计出血」写「镜像外扩」；`custom_orders` 文档串、样例注释、SKILL / usage / guide、人设「规格图案」一句同步。`bleed_cm` 线上仍是 4，没动 `podflow.yaml`。
+- **测试**：`tests/test_bleed.py` 重写 6 个（四边、四角、横图对拍 numpy、RGBA、超宽报错、文案）；副本 `test_bleed` / `test_size_packs` / `test_custom_orders` 62 过（SQLite）；3 项变异（换回旧算法、角块翻错向、镜像不含边线那一行）都抓到；ruff check / format 干净。网关一次性容器人设测试 2 过。
+- **上线**：底稿 `.pod-mirror-base` = 16:26 的线上，上线前核对线上 = 底稿；17:57:11 拷入 10 个文件（先临时名再 `command mv -f`），拷后线上 = `.pod-mirror-wip`。备份 `/work/backups/pod-blanket-skill-20261210-175709-before-mirror.tgz`（已解开核对与底稿一致）。人设源文件只改这一句，18:01:16 整份重装（旧的 `/work/backups/pod-blanket-SOUL-installed-20261210-180116-mirror.md`）。
+- **老包补做**（一次性，不写 `size_packs`、不改飞书）：`backend/.deer-flow/tmp-bleed-review/mirror_rebleed.py` 用副本的 `bleed.py`，读 109 款老 zip（三张、无出血），出四张（30x40 / 60x80 都取那张 3:4）四边各 3 cm，JPG 95、4:4:4、沿用 ICC；每张核对出血后中间那块与原图逐像素相同。109 款 436 张全成，包 1.06 GB，OSS `pod-blanket/exports/bleed-review/20261210/mirror3cm.zip`，签 30 天下载链接（到 2027-01-09）。多数 1728x2304 的 3:4：30x40 四边 69 px、60x80 35 px；两款原图小，42 / 21 px。
+- **回退**：解开上面的备份、人设装回备份；或 `bleed_cm` 改 0。
+- **待看**：下一款真实新动销的四张图（镜像边）和卡片那行。
 
 ## 2026-12-04 15:27 设计出血（`.pod-bleed-wip`）
 
