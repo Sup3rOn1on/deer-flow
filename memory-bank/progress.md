@@ -1,7 +1,20 @@
 # Progress
-[Last Updated: 2026-12-08]
+[Last Updated: 2026-12-15]
 
 ## 已完成里程碑
+
+### 2026-12-15 开通金丹虹、杨笛
+
+- 做了什么：`onboard_member.py add` 建账号（不设密码）。杨笛 `yang***@onetarjz.com` 绑 `ou_8aaca833…`；金丹虹 `jind***@163.com` 17:15 前绑 `ou_cd8dbdb4…`。两人当时都不在「POD 推送」，17:15 金丹虹已在通讯录权限范围。
+- 配置：`podflow.yaml` 备份 `podflow.yaml.bak-20261215-members`（加杨笛前）、`podflow.yaml.bak-20261215-before-jindan`（加金丹虹前）。`table.share_edit` 与 `notify.sales.receivers` 两人已加。推送仍只发「POD 推送」群。金丹虹用 `POST /im/v1/chats/:chat_id/members` 拉进群；杨笛当时已在群里。
+- 验证：两人飞书绑定各 1；周表格 W44 到 W51 共 12 本（含 4 本续本）补可编辑、0 错误；读回 W51 金丹虹 `perm=edit`，W51 / W50-2 杨笛 `perm=edit`。群成员读回有金丹虹、杨笛。
+- 遗留：网页登录没开。
+
+### 2026-12-10 1店上架用礼品折叠图做第一张（20:31 上线）
+
+- 做了什么：用户要 1店上架时第一张换成毛毯礼品折叠图。勾了 `mooya.fold_stores`（`[s1]`）里的店的款入队时交 mooya 新预设 `pod_blanket_fold` / `pod_blanket_2d_fold`（多一张礼品折叠，一套 10 张场景图，`podflow/gift_fold.py`）；本机图位校验不算折叠图，折叠预设缺折叠图按缺图自愈。排图在 mooya：1店折叠图第 1 张、去掉 02，其他店不上它；套图出完后才补勾 1店的款没有折叠图（用户接受）。
+- 验证：worktree SQLite 全量 1170 过；新测试 6 个 + 4 项变异；拷入后线上 40 过；网关读回 `fold_stores ['s1']`。mooya 侧 5174 smoke 两套 gate pass、19:47 上 5175、19:49 生产店铺规则。
+- 部署：以线上为底三方合并、临时名 + `command mv -f` 拷入，备份 `/work/backups/pod-blanket-skill-20261210-203138-before-foldlead.tgz`；回退删 `fold_stores` 一行。详见 `feature-plans/pod-listing-autopilot/progress.md` 12-10、`.pod-temu-NOTE.md` 同日一节。
 
 ### 2026-12-08 工作区推送 GitHub（11-02 以来的 fork 改动）
 

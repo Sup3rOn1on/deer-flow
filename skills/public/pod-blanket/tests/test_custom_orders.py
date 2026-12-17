@@ -863,4 +863,4 @@ def test_print_gets_bleed_when_configured(home, fake, seed_image) -> None:
     fitted = size_packs.target_box(*pattern_size, 5, 6, "stretch")["size"]
     bx, by = bleed.pixels(*fitted, (50, 60), 4)
     assert out["print"]["size"] == f"{fitted[0] + 2 * bx}x{fitted[1] + 2 * by}"
-    assert out["print"]["method_text"].endswith("；四边各加 4 cm 出血（边框沿法线拉开）")
+    assert out["print"]["method_text"].endswith("；四边各加 4 cm 出血（镜像外扩）")

@@ -1366,6 +1366,162 @@ def test_engine_setting_is_checked(home, fake) -> None:
     assert not check["ok"] and "叠线逐档裁切要连 mooya" in check["detail"]
 
 
+# ---------------------------------------------------------------- mooya 5:6 扩图出血（engine: spec_pack，2026-12-15）
+
+SPEC_NAMES = ["{code}_30x40.jpg", "{code}_40x50.jpg", "{code}_50x60.jpg", "{code}_60x80.jpg"]
+
+
+def _spec_on(home, *, bleed_cm=4) -> None:
+    _sizes_on(home, receivers=False, engine="spec_pack", bleed_cm=bleed_cm)
+
+
+def test_spec_engine_new_sale_stores_the_mooya_pack(home, fake, seed_image, capsys) -> None:
+    from podflow import bleed
+
+    ctx, _asset_id = _sales_ledger(home, fake, seed_image)
+    _spec_on(home)
+    ctx = reopen(home)
+    fake.feishu_sent.clear()
+    _sell(fake, "ai_temu_deerflow", "Deer0001")
+    listed_table.pull(ctx)
+    built = size_packs.run(ctx)
+    assert (built["built"], built["failed"]) == (1, 0)
+    pack = size_packs.get(ctx, "Deer0001")
+    assert (pack["state"], pack["method"], pack["decided_by"]) == ("ok", "spec", "llm")
+    # 交 mooya 一次：原图原样送（不转 JPEG），货号、出血 4 cm、JPG 质量；不问叠线裁切、不问 P17
+    (asked,) = fake.mooya_spec_requests
+    row = listed_table.rows(ctx, code="Deer0001")[0]
+    original = listed_table.pattern_file(ctx, row, original=True)["data"]
+    assert asked["meta"] == {"code": "Deer0001", "bleed_cm": 4.0, "jpeg_quality": 95, "client_ref": "Deer0001"}
+    assert asked["sha256"] == sha256_bytes(original)
+    assert not fake.mooya_fit_requests and not fake.p17_inputs
+    # 包原样存：四张、文件名按成品从小到大，和 mooya 回的逐字节相同
+    stored = _oss_bytes(ctx, fake, pack["path"])
+    want = [n.format(code="Deer0001") for n in SPEC_NAMES]
+    images = _zip_images(stored)
+    assert list(images) == want and [f["name"] for f in pack["files"]] == want
+    for (name, img), item, inches in zip(images.items(), pack["files"], size_packs.SPEC_INCHES, strict=True):
+        bx, by = item["bleed_px"]
+        assert item["size"] == f"{img.width}x{img.height}" and item["bleed_cm"] == 4
+        assert item["finished_cm"] == list(bleed.finished_cm(inches, 4)), name
+        assert (bx, by) == bleed.pixels(img.width - 2 * bx, img.height - 2 * by, inches, 4), name
+    text = size_packs.method_text(pack)
+    assert text.startswith("5:6 扩图后带出血裁切：扩图 gpt-image-2.5-sunburst · 超分 topaz；")
+    assert text.endswith("；四边各 4 cm 出血（扩图画面）") and "镜像" not in text
+    # 新动销卡片写四个成品尺寸
+    assert digest.run_schedule(ctx)["sales"]["packs"] == 1
+    assert f"规格图（30x40 / 40x50 / 50x60 / 60x80 英寸，含出血）：{text}" in card_text(
+        _sale_cards(fake)["Deer0001"]
+    )
+    status = run(capsys, "temu", "listed", "sizes")
+    assert status["engine"] == "spec_pack" and status["methods"] == {"spec/llm": 1}
+    # 人指定做法：照旧走拉伸 / 裁切几何 + 镜像出血，不问 mooya；--force 按当前做法再要一次
+    out = run(capsys, "temu", "listed", "sizes", "Deer0001", "--method", "stretch")
+    assert (out["method"], out["decided_by"]) == ("stretch", "manual") and len(fake.mooya_spec_requests) == 1
+    out = run(capsys, "temu", "listed", "sizes", "Deer0001", "--force")
+    assert (out["method"], out["decided_by"]) == ("spec", "llm") and len(fake.mooya_spec_requests) == 2
+    # 只出不存（dry-run）：问 mooya，不写库、不上传
+    objects = len(fake.oss_objects)
+    dry = run(capsys, "temu", "listed", "sizes", "Deer0001", "--dry-run")
+    assert dry["dry_run"] and dry["method"] == "spec" and len(dry["files"]) == 4
+    assert len(fake.oss_objects) == objects and len(fake.mooya_spec_requests) == 3
+    # doctor 写明做法
+    checks = {c["check"]: c for c in doctor.run(reopen(home))["checks"]}
+    engine_check = checks["规格图做法（temu.listed.sizes.engine）"]
+    assert engine_check["ok"] and "5:6 扩图出血" in engine_check["detail"] and "1800" in engine_check["detail"]
+
+
+def test_spec_engine_retries_then_falls_back_to_mirror_bleed(home, fake, seed_image) -> None:
+    ctx, _asset_id = _sales_ledger(home, fake, seed_image)
+    _spec_on(home)
+    ctx = reopen(home)
+    held: list = []
+    # mooya 出包失败（502）：记 error，隔 RETRY_MINUTES 重试
+    fake.mooya_fail["spec"] = 502
+
+    def remember(_reply: dict) -> None:
+        held.append(getattr(ctx.db._local, "conn", None))
+
+    size_packs.enqueue(ctx, ["Deer0001"])
+    size_packs.run(ctx)
+    pack = size_packs.get(ctx, "Deer0001")
+    assert (pack["state"], pack["attempts"], pack["method"]) == ("error", 1, None)
+    assert "扩图出血失败" in pack["last_error"] and "HTTP 502" in pack["last_error"]
+    # 包对不上（少一张）：不用，照样记失败
+    del fake.mooya_fail["spec"]
+
+    def drop_one(reply: dict) -> None:
+        remember(reply)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(io.BytesIO(reply["zip"])) as src, zipfile.ZipFile(
+            buf, "w", compression=zipfile.ZIP_STORED
+        ) as dst:
+            for name in src.namelist()[:3]:
+                dst.writestr(name, src.read(name))
+        reply["zip"] = buf.getvalue()
+
+    fake.mooya_spec_reply = drop_one
+    _age(ctx, "Deer0001", size_packs.RETRY_MINUTES + 1)
+    size_packs.run(ctx)
+    pack = size_packs.get(ctx, "Deer0001")
+    assert (pack["state"], pack["attempts"]) == ("error", 2) and "不是" in pack["last_error"]
+    assert not pack["path"]
+    # 等 mooya 出包时不占数据库连接
+    assert held == [None]
+    # 最后一次还不行：按拉伸 + 镜像出血兜底，照样出四张
+    _age(ctx, "Deer0001", size_packs.RETRY_MINUTES + 1)
+    size_packs.run(ctx)
+    pack = size_packs.get(ctx, "Deer0001")
+    assert (pack["state"], pack["method"], pack["decided_by"], pack["attempts"]) == ("ok", "stretch", "fallback", 3)
+    assert [f["name"] for f in pack["files"]] == [n.format(code="Deer0001") for n in SPEC_NAMES]
+    assert size_packs.method_text(pack).endswith("；四边各加 4 cm 出血（镜像外扩）")
+    # 好了以后 --force 重出：传 OSS 失败时下次重试再向 mooya 要（mooya 那边走缓存）
+    fake.mooya_spec_reply = None
+    size_packs.enqueue(ctx, ["Deer0001"], force=True)
+    fake.oss_fail_puts = 50
+    asked = len(fake.mooya_spec_requests)
+    size_packs.run(ctx)
+    pack = size_packs.get(ctx, "Deer0001")
+    assert (pack["state"], pack["method"]) == ("error", "spec") and "传 OSS 失败" in pack["last_error"]
+    fake.oss_fail_puts = 0
+    _age(ctx, "Deer0001", size_packs.RETRY_MINUTES + 1)
+    size_packs.run(ctx)
+    pack = size_packs.get(ctx, "Deer0001")
+    assert (pack["state"], pack["method"]) == ("ok", "spec") and len(fake.mooya_spec_requests) == asked + 2
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        (lambda r: r["meta"]["files"][1].update(px=[1, 1]), "读数写"),
+        (lambda r: r["meta"]["files"][0].update(bleedCm=3), "出血 3 cm"),
+        (lambda r: r["meta"]["files"][2].update(bleedPx=[1, 1]), "应是"),
+        (lambda r: r["meta"].update(files=r["meta"]["files"][1:]), "读数里没有"),
+        (lambda r: r.update(zip=b"not a zip"), "打不开"),
+    ],
+)
+def test_check_spec_refuses_anything_off(change, error) -> None:
+    from conftest import spec_pack_reply
+
+    reply = spec_pack_reply("Deer0001", 4.0, 95)
+    assert len(size_packs.check_spec(reply, "Deer0001", 4.0)) == 4
+    change(reply)
+    with pytest.raises(size_packs.SpecError, match=error):
+        size_packs.check_spec(reply, "Deer0001", 4.0)
+
+
+def test_spec_engine_needs_bleed(home, fake, seed_image) -> None:
+    ctx, _asset_id = _sales_ledger(home, fake, seed_image)
+    _spec_on(home, bleed_cm=0)
+    ctx = reopen(home)
+    check = {c["check"]: c for c in doctor.run(ctx)["checks"]}["规格图做法（temu.listed.sizes.engine）"]
+    assert not check["ok"] and "bleed_cm" in check["detail"]
+    size_packs.enqueue(ctx, ["Deer0001"])
+    size_packs.run(ctx)
+    pack = size_packs.get(ctx, "Deer0001")
+    assert pack["state"] == "error" and "bleed_cm" in pack["last_error"] and not fake.mooya_spec_requests
+
+
 # ---------------------------------------------------------------- 设计出血（temu.listed.sizes.bleed_cm，2026-12-04）
 
 BLEED_NAMES = ["{code}_30x40.jpg", "{code}_40x50.jpg", "{code}_50x60.jpg", "{code}_60x80.jpg"]
@@ -1403,7 +1559,7 @@ def test_bleed_on_builds_four_sizes_with_bleed(home, fake, seed_image) -> None:
     # 同为 3:4 的两张出血像素不一样
     assert pack["files"][0]["bleed_px"] != pack["files"][3]["bleed_px"]
     text = size_packs.method_text(pack)
-    assert text.endswith("；四边各加 4 cm 出血（边框沿法线拉开）") and text.startswith("叠线逐档裁切：")
+    assert text.endswith("；四边各加 4 cm 出血（镜像外扩）") and text.startswith("叠线逐档裁切：")
     assert digest.run_schedule(ctx)["sales"]["packs"] == 1
     card = card_text(_sale_cards(fake)["Deer0001"])
     assert f"规格图（30x40 / 40x50 / 50x60 / 60x80 英寸，含出血）：{text}" in card

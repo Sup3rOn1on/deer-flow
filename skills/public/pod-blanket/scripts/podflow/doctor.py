@@ -337,14 +337,32 @@ def _size_engine_check(ctx: Ctx) -> dict[str, Any]:
         used = size_packs.engine(ctx)
     except StageError as exc:
         return _check(name, False, str(exc), level="error")
-    if used != size_packs.ENGINE_LINES:
+    if used == size_packs.ENGINE_P17:
         return _check(
             name, True, "P17：整款判一次拉伸还是裁切，三张同一种做法", level="warn"
         )
+    spec = used == size_packs.ENGINE_SPEC
+    label = "5:6 扩图出血" if spec else "叠线逐档裁切"
     try:
         mooya.Client(ctx, client=mooya.submit_client(ctx)).close()
     except mooya.MooyaError as exc:
-        return _check(name, False, f"叠线逐档裁切要连 mooya：{exc}", level="error")
+        return _check(name, False, f"{label}要连 mooya：{exc}", level="error")
+    if spec:
+        from . import bleed
+
+        try:
+            bleed_cm = bleed.cm(ctx)
+        except StageError as exc:
+            return _check(name, False, str(exc), level="error")
+        if not bleed_cm:
+            return _check(name, False, "5:6 扩图出血要配 temu.listed.sizes.bleed_cm（现在是 0）", level="error")
+        return _check(
+            name,
+            True,
+            f"5:6 扩图出血（mooya /spec-pack，客户端 {mooya.submit_client(ctx)}，四张都由 mooya 扩图后带 "
+            f"{bleed_cm:g} cm 出血裁好；等出包最多 {size_packs.spec_timeout(ctx):g} 秒）",
+            level="warn",
+        )
     return _check(
         name,
         True,
@@ -368,7 +386,7 @@ def _size_bleed_check(ctx: Ctx) -> dict[str, Any]:
     return _check(
         name,
         True,
-        f"四边各加 {value:g} cm（边框沿法线拉开）；规格图四张 30x40 / 40x50 / 50x60 / 60x80，定制成图同样加",
+        f"四边各加 {value:g} cm（镜像外扩）；规格图四张 30x40 / 40x50 / 50x60 / 60x80，定制成图同样加",
         level="warn",
     )
 

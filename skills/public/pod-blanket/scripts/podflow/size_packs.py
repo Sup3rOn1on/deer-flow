@@ -20,6 +20,10 @@
 - 对账（2026-11-19，reconcile）：新动销靠拉底账时「首单从无到有」那一下进队。那一下丢了（拉到一半出错、进队出错）、首单
   进底账时已经过了新鲜窗口、出包失败停在 gave_up 的，以前只能人在对话框里要。巡检每 10 分钟按状态补一遍，只看首单在
   temu.listed.sizes.since 之后的款（不配不对账，守住「只做以后新动销的」）。
+- 5:6 扩图出血（2026-12-15，temu.listed.sizes.engine: spec_pack）：把原图交 mooya `POST /api/service/v1/spec-pack`，
+  mooya 放进 5:6 画板保守扩图、×2 超分，按四个成品尺寸（四边 bleed_cm、1 英寸 = 2.5 cm）居中只裁，回四张 JPG 的 ZIP；
+  这里逐张核对（文件名、尺寸、比例、出血像素和 bleed.pixels 一致）后原样存。不再拉伸、不再镜像出血。失败照旧隔 3 分钟
+  重试，最后一次按拉伸 + 镜像出血兜底；重试同一张图 mooya 走缓存不再付费。人工 --method 照旧走拉伸 / 裁切几何。
 """
 
 from __future__ import annotations
@@ -83,11 +87,18 @@ DECISION_FIELDS = ("method", "anchor_x", "anchor_y", "reason", "decided_by", "ca
 # 改比例的做法（temu.listed.sizes.engine）：crop_line_fit = mooya 叠线逐档裁切适配，p17 = 旧做法
 ENGINE_LINES = "crop_line_fit"
 ENGINE_P17 = "p17"
-ENGINES = (ENGINE_LINES, ENGINE_P17)
+ENGINE_SPEC = "spec_pack"
+ENGINES = (ENGINE_LINES, ENGINE_P17, ENGINE_SPEC)
 DEFAULT_ENGINE = ENGINE_P17
 # 叠线裁切的做法记成 method = lines（每个比例的 plan 在 size_pack_fits）
 LINES = "lines"
-METHOD_LABELS = {**METHODS, LINES: "叠线逐档裁切"}
+# mooya 扩图出血的做法记成 method = spec（四张图由 mooya 出好）
+SPEC = "spec"
+METHOD_LABELS = {**METHODS, LINES: "叠线逐档裁切", SPEC: "5:6 扩图后带出血裁切"}
+# spec_pack 等 mooya 出包最多多少秒（扩图 + 超分第一次三五分钟，超分换路或重试时更久）
+DEFAULT_SPEC_TIMEOUT = 1800
+# spec_pack 包里四张图的成品尺寸（英寸，竖版），按从小到大
+SPEC_INCHES: tuple[tuple[int, int], ...] = ((30, 40), (40, 50), (50, 60), (60, 80))
 # 送给 mooya 的目标比例（和 TARGETS 一一对应，横竖由原图定）；keep_tolerance = 0：三张都要精确比例（用户 2026-11-23 定）
 FIT_TARGETS = tuple(f"{ratio_w}:{ratio_h}" for _label, ratio_w, ratio_h in TARGETS)
 FIT_KEEP_TOLERANCE = 0
@@ -149,7 +160,8 @@ def max_attempts(ctx: Ctx) -> int:
 
 
 def engine(ctx: Ctx) -> str:
-    """改比例的做法（temu.listed.sizes.engine）：crop_line_fit（mooya 叠线逐档裁切）或 p17（缺省）；写错的报错。"""
+    """改比例的做法（temu.listed.sizes.engine）：crop_line_fit（mooya 叠线逐档裁切）、spec_pack（mooya 5:6 扩图出血）
+    或 p17（缺省）；写错的报错。"""
     value = str(ctx.setting("temu.listed.sizes.engine") or DEFAULT_ENGINE).strip()
     if value not in ENGINES:
         raise StageError(
@@ -169,6 +181,17 @@ def fit_timeout(ctx: Ctx) -> float:
     )
 
 
+def spec_timeout(ctx: Ctx) -> float:
+    """等 mooya 扩图出血包最多多少秒（temu.listed.sizes.spec_timeout_seconds）。"""
+    return max(
+        300.0,
+        float(
+            ctx.setting("temu.listed.sizes.spec_timeout_seconds", DEFAULT_SPEC_TIMEOUT)
+            or DEFAULT_SPEC_TIMEOUT
+        ),
+    )
+
+
 def zip_filename(code: str) -> str:
     return f"{code}_规格图案.zip"
 
@@ -182,7 +205,12 @@ def method_text(pack: dict[str, Any] | None) -> str:
     if pack["method"] == "crop" and (pack.get("anchor_x"), pack.get("anchor_y")) != ("center", "center"):
         label += f"（{_anchor_text(pack.get('anchor_x'), pack.get('anchor_y'))}）"
     bleed_cm = bleed_of(pack)
-    suffix = f"；{bleed.text(bleed_cm)}" if bleed_cm else ""
+    if not bleed_cm:
+        suffix = ""
+    elif pack["method"] == SPEC:
+        suffix = f"；四边各 {bleed_cm:g} cm 出血（扩图画面）"
+    else:
+        suffix = f"；{bleed.text(bleed_cm)}"
     if pack.get("decided_by") == "fallback":
         return f"{label}（大模型没判出来，按拉伸兜底）{suffix}"
     if pack.get("decided_by") == "manual":
@@ -600,6 +628,109 @@ def _fallback(error: str) -> dict[str, Any]:
     }
 
 
+# ---------------------------------------------------------------- mooya 5:6 扩图出血（spec_pack）
+
+
+class SpecError(ValueError):
+    """mooya 扩图出血包对不上：缺图、尺寸 / 比例 / 出血和读数不符、出血没配。"""
+
+
+def make_spec_pack(ctx: Ctx, code: str, data: bytes) -> tuple[dict[str, Any], dict[str, Any]]:
+    """交 mooya 出四张带出血的规格图，核对后返回（判定, {zip, files}）。调不通抛 mooya.MooyaError，包对不上抛 SpecError。"""
+    bleed_cm = bleed.cm(ctx)
+    if not bleed_cm:
+        raise SpecError("spec_pack 要配 temu.listed.sizes.bleed_cm（四边出血厘米），现在是 0")
+    fmt = (images.open_image(data).format or "png").lower()
+    # 扩图 + 超分要三五分钟：等的时候不占数据库连接
+    ctx.db.release()
+    with mooya.Client(ctx, client=mooya.submit_client(ctx)) as api:
+        reply = api.spec_pack(
+            data=data,
+            filename=f"{code}.{fmt}",
+            code=code,
+            bleed_cm=bleed_cm,
+            jpeg_quality=pattern_jpg.quality(ctx),
+            client_ref=code,
+            timeout=spec_timeout(ctx),
+        )
+    files = check_spec(reply, code, bleed_cm)
+    meta = reply["meta"]
+    decision = {
+        "method": SPEC,
+        "anchor_x": "center",
+        "anchor_y": "center",
+        "reason": spec_reason(meta, files)[:120],
+        "decided_by": "llm",
+        "call_id": None,
+        "model": (meta.get("outpaint") or {}).get("model"),
+    }
+    return decision, {"zip": reply["zip"], "files": files}
+
+
+def check_spec(reply: Any, code: str, bleed_cm: float) -> list[dict[str, Any]]:
+    """mooya 扩图出血包逐张核对：四张、文件名按成品从小到大、只存不压、尺寸与读数一致、比例是含出血的成品比例、
+    出血像素和 bleed.pixels 差 ≤1。对不上一律 SpecError：宁可重试、兜底，也不交歪图。"""
+    if not isinstance(reply, dict) or not isinstance(reply.get("meta"), dict) or not reply.get("zip"):
+        raise SpecError(f"mooya 回的不是规格图案包：{str(reply)[:120]}")
+    by_name = {str(f.get("name")): f for f in reply["meta"].get("files") or [] if isinstance(f, dict)}
+    want = [f"{code}_{w}x{h}.jpg" for w, h in SPEC_INCHES]
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(reply["zip"]))
+    except zipfile.BadZipFile as exc:
+        raise SpecError(f"mooya 回的 ZIP 打不开：{exc}") from exc
+    with zf:
+        names = [i.filename for i in zf.infolist()]
+        if names != want:
+            raise SpecError(f"mooya 包里的文件 {names} 不是 {want}")
+        if any(i.compress_type != zipfile.ZIP_STORED for i in zf.infolist()):
+            raise SpecError("mooya 包不是只存不压")
+        files = []
+        for name, inches in zip(want, SPEC_INCHES, strict=True):
+            item = by_name.get(name)
+            if not item:
+                raise SpecError(f"mooya 读数里没有 {name}")
+            jpg = zf.read(name)
+            img = images.open_image(jpg)
+            if img.format != "JPEG":
+                raise SpecError(f"{name} 不是 JPEG")
+            width, height = img.size
+            try:
+                bx, by = (int(v) for v in item["bleedPx"])
+                px = [int(v) for v in item["px"]]
+            except (KeyError, TypeError, ValueError) as exc:
+                raise SpecError(f"mooya 读数里 {name} 写坏了：{str(item)[:120]}") from exc
+            if px != [width, height]:
+                raise SpecError(f"{name} 实际 {width}x{height}，读数写 {px}")
+            if float(item.get("bleedCm") or 0) != float(bleed_cm):
+                raise SpecError(f"{name} 出血 {item.get('bleedCm')} cm，要的是 {bleed_cm:g} cm")
+            total_w, total_h = bleed.finished_cm(inches, bleed_cm)
+            if height < width or abs((width / height) / (total_w / total_h) - 1) > FIT_RATIO_TOLERANCE:
+                raise SpecError(f"{name} {width}x{height} 不是 {total_w:g}x{total_h:g} cm 的比例")
+            fx, fy = bleed.pixels(width - 2 * bx, height - 2 * by, inches, bleed_cm)
+            if abs(fx - bx) > 1 or abs(fy - by) > 1:
+                raise SpecError(f"{name} 出血 {bx}x{by} px，按 {bleed_cm:g} cm 应是 {fx}x{fy} px")
+            files.append(
+                {
+                    "name": name,
+                    "size": f"{width}x{height}",
+                    "bytes": len(jpg),
+                    "bleed_cm": bleed_cm,
+                    "finished_cm": [total_w, total_h],
+                    "bleed_px": [bx, by],
+                    "dpi": item.get("dpi"),
+                }
+            )
+    return files
+
+
+def spec_reason(meta: dict[str, Any], files: list[dict[str, Any]]) -> str:
+    """一句话：「扩图 gpt-image-2.5-sunburst · 超分 topaz；145 / 117 / 98 / 75 DPI」。"""
+    model = (meta.get("outpaint") or {}).get("model") or "?"
+    engine_name = (meta.get("upscale") or {}).get("engine") or "?"
+    dpis = " / ".join(f"{float(f['dpi']):.0f}" for f in files if f.get("dpi") is not None)
+    return f"扩图 {model} · 超分 {engine_name}" + (f"；{dpis} DPI" if dpis else "")
+
+
 # ---------------------------------------------------------------- 库
 
 
@@ -782,6 +913,22 @@ def _build(
         }
     else:
         decision = _kept_decision(ctx, code, pack, source_sha)
+        if decision and decision["method"] == SPEC:
+            # 扩图出血的包每次都向 mooya 要（同一张图 mooya 走缓存、不再付费）；引擎换了就按新引擎判
+            decision = None
+    made: dict[str, Any] | None = None
+    if decision is None and engine(ctx) == ENGINE_SPEC:
+        try:
+            decision, made = make_spec_pack(ctx, code, data)
+        except (mooya.MooyaError, ValueError, OSError, zipfile.BadZipFile) as exc:
+            error = f"{type(exc).__name__}: {exc}"[:200]
+            if dry_run:
+                return {"code": code, "dry_run": True, "error": f"扩图出血失败：{error}"}
+            if attempts < max_attempts(ctx):
+                return _fail(ctx, code, attempts, f"扩图出血失败：{error}")
+            decision = _fallback(error)
+        if not dry_run:
+            _update(ctx, code, **{k: decision.get(k) for k in DECISION_FIELDS})
     if decision is None:
         lines = engine(ctx) == ENGINE_LINES
         stage = "叠线裁切判定" if lines else "P17 判定"
@@ -806,11 +953,12 @@ def _build(
             _update(ctx, code, **{k: decision.get(k) for k in DECISION_FIELDS})
             if decision.get("fit"):
                 _save_fit(ctx, code, source_sha, decision["fit"])
-    try:
-        made = make_pack(ctx, code, data, decision)
-    except (OSError, ValueError, Image.DecompressionBombError) as exc:
-        error = f"出图失败：{type(exc).__name__}: {exc}"
-        return {"code": code, "dry_run": True, "error": error} if dry_run else _fail(ctx, code, attempts, error)
+    if made is None:
+        try:
+            made = make_pack(ctx, code, data, decision)
+        except (OSError, ValueError, Image.DecompressionBombError) as exc:
+            error = f"出图失败：{type(exc).__name__}: {exc}"
+            return {"code": code, "dry_run": True, "error": error} if dry_run else _fail(ctx, code, attempts, error)
     summary = {
         "code": code,
         "method": decision["method"],

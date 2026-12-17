@@ -1,5 +1,5 @@
 # Active Context
-[Last Updated: 2026-12-07]
+[Last Updated: 2026-12-15]
 
 ## 当前焦点
 
@@ -9,14 +9,9 @@
 
 ## 最近完成
 
-- 2026-11-19 / 11-25 裂变合理性（`theme_tie`、P18 复核、P19 底图检查）+ 节日锁与中文字改英文（S02H / P20、`fission_locks`、DNA `english_text_only`）已上线；第一批节日图 / 中文图的方向、11-19 那批丢弃占比、595 张老档案补 `theme_tie` 仍待看（见 progress.md 同名条目、`feature-plans/pod-fission-coherence/`、`pod-fission-holiday-text/`）。
+- 2026-12-15 开通金丹虹、杨笛：两人都已绑定。选款表可编辑、动销接收人已加，W44–W51 十二本可编辑。两人都在「POD 推送」群。网页登录没开（见 progress.md 同名条目）。
 - 2026-12-04 规格图 / 定制成图加设计出血（15:27 上线，`temu.listed.sizes.bleed_cm: 4`）：边框沿法线拉开、带内不动，规格图包变四张（30x40 / 40x50 / 50x60 / 60x80）；旧包不重做。待看下一款真实新动销的四张图（见 progress.md 同名条目、`feature-plans/pod-size-packs/`）。
 - 2026-12-03 开通孙楠、郑玮可：16:59 / 17:00 绑定（`ou_99f436f5…` / `ou_e3a552d9…`）；选款表可编辑与动销接收人已加，W44–W49 八本周表格已补可编辑。待韦笑把两人拉进「POD 推送」群（见 progress.md 同名条目）。
-- 2026-11-30 定制订单出图（mooya 12:14 `/direct-edit` 上 5175；13:18 引擎、13:19 网关 / 人设）：单聊「定制 货号 尺寸 内容」两三分钟回按订单比例裁好的生产图 + 效果图，只发本人；照片定制图文一起发走人设。试跑 4 单（文字 3、照片 1，照片用 AI 样例）都一次对上（见 progress.md 同名条目、`feature-plans/pod-custom-orders/`）。
-- 2026-11-30 上架积压放行（04:46 引擎）：150 单套图出完却被本机图位核对挡住、从没交给 mooya（2D 77 款一款没上过）；派生场景图按标题补方案 id、mooya 模式交单前不查图位，第一轮交出 133 款；加「上架没交出去」提醒（见 progress.md 同名条目、`feature-plans/pod-listing-autopilot/`）。
-- 2026-11-30 网关被 OOM 杀掉 6 个半小时（11-29 一次 26 张图同时拆）：03:14 恢复；04:28 拆解排队 + podctl 先挨杀 + 看门狗；12:19 补强：容器 7G、拆解最多 8 个且按内存实占放行、对话框规格图一条消息一个后台（全局 3 个）、看门狗先软拉起 worker + 85% 预警。待大批传图验证（见 progress.md 两条 11-30、`feature-plans/pod-image-intake/`）。
-- 2026-11-27 `temu retry` 不再被刷回 +「建箱卡住」提醒（19:08 引擎）：mooya 19:00 上了建箱重试与样板缺属性整店等待；这边样板卡住按店发推送群、重试用尽的失败汇总，brief 下也发（见 progress.md 同名条目、`feature-plans/pod-listing-autopilot/`）。
-- 2026-11-26 六店上架两天全失败：Temu 11-24 晚给毛毯类目加了必填「内衬材质」，mooya 6 个样板没有。样板补「涤纶 100%」后，在 mooya 侧重试 1096 单，1089 单已上架。`temu retry`（mooya 模式）会被在跑的 sync 刷回（11-27 已修）。
 
 ## 最近技术决策
 
@@ -63,6 +58,7 @@
 
 ## 下一步 / 阻塞项
 
+- 1店礼品折叠主图（12-10 20:31 上线，`mooya.fold_stores: [s1]`）：看第一款勾了 1店的新套图交 `pod_blanket_fold`、上 1店后第 1 张是礼品折叠且没有 02（`feature-plans/pod-listing-autopilot/progress.md` 12-10、mooya `feature-plans/blanket-fold-lead`）。
 - POD 网页端：发 4 位成员的网页初始密码（发完删行）；在家用要先把出口 IP 加进安全组；明早核对网页「推送群」和飞书群一致（见 `feature-plans/pod-web-console/progress.md`）。
 - 裂变 50 张：看候选表约 50 行与 i2i 占比、第一次真实补批。11-20 起图生图走 sunburst-c：明天对账单（c key 涨、2.5 key 降），两三天看选中率与低档渠道占比（见 `feature-plans/pod-fission-upgrade/progress.md`）。
 - 候选表手测（10-30 下午改；11-03 加「N店已选」：取消勾去店、全取消改没选中、模板里设封面效果；11-04 勾上马上进「已选中」（11-10 视图版本 11 才真正生效，「N店已选」直接按勾筛、不放套图行；247 张已升完，11-11 实测勾上即「是」；11-11 又被人手改的 6 张已按用户定一次性改回，程序不自动改回）、表名选款完成 / 有新图、「待选」第一张是原图案）：表顶只剩「选款完成」、图没出完也能点、勾店铺 5 分钟后自动走、选中的款都上架后表进「已归档」、「选中的款」五个视图（见 `feature-plans/pod-listing-autopilot/progress.md`「待手测」）；交付包行打勾看沉底（见 pod-blanket-agent「待手测」第一条）；11-10「2D 标签」（11-11 起「N店已选」卡片也有）：勾店铺 + 2D 的第一款套图 7 张带标、只勾 2D 不选中（见 `feature-plans/pod-label-2d/progress.md`「待手测」）。
