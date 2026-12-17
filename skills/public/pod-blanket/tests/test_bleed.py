@@ -1,7 +1,7 @@
 """设计出血（2026-12-04，feature-plans/pod-size-packs）：规格图 / 定制成图改好比例后四边各加 bleed_cm 厘米。
 
 - 厘米按工厂尺寸表 1 英寸 = 2.5 cm 折像素：768x1024 的 3:4 图印 30x40 英寸加 4 cm 是四边各 41 px，印 60x80 是 20 px。
-- 边框沿法线拉开：只拉最外一圈和边缘同色的带，带以内逐像素不动；边缘没有纯色带按出血宽度那一圈拉。
+- 镜像外扩（2026-12-10 起）：原图整张原样居中；每条边外是以边线为轴翻过去的那一圈，四角两向都翻。
 - 配置写错报错，0 = 不加。
 """
 
@@ -15,24 +15,10 @@ from conftest import reopen, set_config
 from podflow import bleed, doctor
 from podflow.stages.common import StageError
 
-NAVY = (8, 20, 50)
-GOLD = (220, 190, 110)
 
-
-def _framed(
-    width: int = 768, height: int = 1024, band: int = 12, seed: int = 3
-) -> Image.Image:
-    """深蓝外框 band 像素 + 一道 4 px 金线 + 里面随机花纹。"""
+def _noise(width: int = 768, height: int = 1024, seed: int = 3) -> Image.Image:
     rng = np.random.default_rng(seed)
-    arr = rng.integers(0, 256, (height, width, 3), dtype=np.uint8)
-    arr[:band], arr[-band:], arr[:, :band], arr[:, -band:] = NAVY, NAVY, NAVY, NAVY
-    line = slice(band, band + 4)
-    tail = slice(-band - 4, -band)
-    arr[line, band:-band] = GOLD
-    arr[tail, band:-band] = GOLD
-    arr[band:-band, line] = GOLD
-    arr[band:-band, tail] = GOLD
-    return Image.fromarray(arr)
+    return Image.fromarray(rng.integers(0, 256, (height, width, 3), dtype=np.uint8))
 
 
 def test_pixels_follow_the_factory_size_table() -> None:
@@ -45,64 +31,54 @@ def test_pixels_follow_the_factory_size_table() -> None:
     assert bleed.pixels(2048, 768, (30, 40), 4) == (82, 41)
     assert bleed.finished_cm((30, 40), 4) == (83, 108)
     assert bleed.finished_cm((60, 80), 4) == (158, 208)
+    # 3 cm：1728x2304 的 3:4 印 30x40 是四边各 69 px，印 60x80 是 35 px
+    assert bleed.pixels(1728, 2304, (30, 40), 3) == (69, 69)
+    assert bleed.pixels(1728, 2304, (60, 80), 3) == (35, 35)
+    assert bleed.finished_cm((30, 40), 3) == (81, 106)
 
 
-def test_extend_stretches_only_the_outer_band() -> None:
-    src = _framed(band=12)
-    out, info = bleed.extend(src, 41, 41)
-    assert out.size == (768 + 82, 1024 + 82)
-    used = info["bands"]["used"]
-    assert (
-        used
-        == info["bands"]["measured"]
-        == {"top": 12, "bottom": 12, "left": 12, "right": 12}
-    )
-    a, b = np.asarray(out, dtype=int), np.asarray(src, dtype=int)
-    # 带以内（金线、花纹）逐像素相同，只整体往里挪了出血宽度
-    assert np.array_equal(a[41 + 12 : -41 - 12, 41 + 12 : -41 - 12], b[12:-12, 12:-12])
-    # 拉开的那一圈还是深蓝，四角也是
-    for block in (
-        a[: 41 + 12, 200:600],
-        a[-41 - 12 :, 200:600],
-        a[200:800, : 41 + 12],
-        a[:53, :53],
-        a[-53:, -53:],
-    ):
-        assert np.abs(block - NAVY).max() <= 2
-    # 金线在出血后的图里还在原来那条线上
-    assert np.abs(a[41 + 12 : 41 + 16, 300] - GOLD).max() <= 2
-
-
-def test_busy_edge_stretches_the_bleed_width() -> None:
-    rng = np.random.default_rng(9)
-    src = Image.fromarray(rng.integers(0, 256, (1024, 768, 3), dtype=np.uint8))
-    out, info = bleed.extend(src, 41, 41)
-    assert info["bands"]["used"] == {"top": 41, "bottom": 41, "left": 41, "right": 41}
+def test_extend_mirrors_each_edge_and_keeps_the_source() -> None:
+    src = _noise()
+    out, info = bleed.extend(src, 41, 30)
+    assert out.size == (768 + 82, 1024 + 60) and info == {"bleed_px": [41, 30]}
     a, b = np.asarray(out), np.asarray(src)
-    assert np.array_equal(a[82:-82, 82:-82], b[41:-41, 41:-41])
+    # 原图整张原样居中
+    assert np.array_equal(a[30:-30, 41:-41], b)
+    # 每条边外是离边最近那一圈以边线为轴翻过去
+    assert np.array_equal(a[:30, 41:-41], b[:30][::-1])
+    assert np.array_equal(a[-30:, 41:-41], b[-30:][::-1])
+    assert np.array_equal(a[30:-30, :41], b[:, :41][:, ::-1])
+    assert np.array_equal(a[30:-30, -41:], b[:, -41:][:, ::-1])
+    # 四角两向都翻
+    assert np.array_equal(a[:30, :41], b[:30, :41][::-1, ::-1])
+    assert np.array_equal(a[:30, -41:], b[:30, -41:][::-1, ::-1])
+    assert np.array_equal(a[-30:, :41], b[-30:, :41][::-1, ::-1])
+    assert np.array_equal(a[-30:, -41:], b[-30:, -41:][::-1, ::-1])
 
 
-def test_band_measure_is_capped_at_twice_the_bleed() -> None:
-    plain = Image.new("RGB", (768, 1024), NAVY)
-    _out, info = bleed.extend(plain, 20, 20)
-    assert info["bands"]["measured"] == {
-        "top": 40,
-        "bottom": 40,
-        "left": 40,
-        "right": 40,
-    }
+def test_extend_matches_numpy_symmetric_pad_on_a_landscape() -> None:
+    src = _noise(width=900, height=500, seed=7)
+    out, _info = bleed.extend(src, 55, 17)
+    want = np.pad(np.asarray(src), ((17, 17), (55, 55), (0, 0)), mode="symmetric")
+    assert np.array_equal(np.asarray(out), want)
+
+
+def test_extend_converts_to_rgb_and_rejects_bleed_wider_than_the_image() -> None:
+    out, _info = bleed.extend(_noise(64, 48).convert("RGBA"), 5, 5)
+    assert out.mode == "RGB" and out.size == (74, 58)
+    with pytest.raises(ValueError, match="超出原图"):
+        bleed.extend(_noise(64, 48), 65, 5)
+    with pytest.raises(ValueError, match="超出原图"):
+        bleed.extend(_noise(64, 48), 5, 0)
 
 
 def test_apply_zero_cm_returns_the_same_image() -> None:
-    src = _framed()
+    src = _noise()
     out, info = bleed.apply(src, (30, 40), 0)
     assert out is src and info == {}
     out, info = bleed.apply(src, (30, 40), 4)
-    assert (
-        out.size == (850, 1106)
-        and info["bleed_cm"] == 4
-        and info["bleed_px"] == [41, 41]
-    )
+    assert out.size == (850, 1106) and info == {"bleed_px": [41, 41], "bleed_cm": 4}
+    assert bleed.text(4) == "四边各加 4 cm 出血（镜像外扩）"
 
 
 def test_config_and_doctor(home) -> None:
@@ -111,7 +87,7 @@ def test_config_and_doctor(home) -> None:
     set_config(home, "temu.listed.sizes", {"enabled": True, "bleed_cm": 4})
     assert bleed.cm(reopen(home)) == 4
     line = doctor._size_bleed_check(reopen(home))
-    assert line["ok"] and "四边各加 4 cm" in line["detail"]
+    assert line["ok"] and "四边各加 4 cm（镜像外扩）" in line["detail"]
     names = {c["check"] for c in doctor.run(reopen(home))["checks"]}
     assert "设计出血（temu.listed.sizes.bleed_cm）" in names
     for bad in ("四厘米", -1, 12):

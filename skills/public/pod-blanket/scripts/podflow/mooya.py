@@ -240,6 +240,34 @@ class Client:
         )
         return resp.json()
 
+    def spec_pack(
+        self,
+        *,
+        data: bytes,
+        filename: str,
+        code: str,
+        bleed_cm: float,
+        jpeg_quality: int,
+        client_ref: str = "",
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """毯子规格图案包（2026-12-15，规格图用）：mooya 把图案放进 5:6 画板保守扩图、×2 超分，再按四个成品尺寸（四边
+        bleed_cm 出血、1 英寸 = 2.5 cm）居中裁好，回 ZIP。返回 {zip: 字节, meta: X-Spec-Pack 头}；第一次要三五分钟，
+        同一张图重试走 mooya 缓存、不再付费。timeout 只给这一个请求放长。"""
+        meta = {"code": code, "bleed_cm": bleed_cm, "jpeg_quality": jpeg_quality, "client_ref": client_ref}
+        resp = self._request(
+            "POST",
+            "/spec-pack",
+            data={"meta": json.dumps(meta, ensure_ascii=False)},
+            files={"image": (filename, data, "application/octet-stream")},
+            **({"timeout": httpx.Timeout(timeout, connect=30.0)} if timeout else {}),
+        )
+        try:
+            head = json.loads(resp.headers.get("X-Spec-Pack") or "")
+        except ValueError as exc:
+            raise MooyaError("mooya 规格图案包没带 X-Spec-Pack 读数") from exc
+        return {"zip": resp.content, "meta": head}
+
     def direct_edit(
         self,
         *,

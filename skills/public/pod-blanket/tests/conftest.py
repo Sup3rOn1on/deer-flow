@@ -9,12 +9,14 @@ from __future__ import annotations
 import base64
 import copy
 import gc
+import hashlib
 import io
 import json
 import os
 import re
 import sys
 import threading
+import zipfile
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -686,6 +688,42 @@ def multipart_part(request: httpx.Request, name: str) -> bytes:
     raise KeyError(name)
 
 
+def spec_pack_reply(
+    code: str, bleed_cm: float, quality: int, *, mother: tuple[int, int] = (1000, 1200), seed: int = 5
+) -> dict[str, Any]:
+    """假 mooya /spec-pack 的回包（同 mooya service_spec_pack：四档按 1 英寸 = 2.5 cm、四边 bleed_cm，在 5:6 母图里居中取
+    含出血比例的最大框，只裁不缩放；JPEG 4:4:4，ZIP_STORED）：{zip, meta}。母图缩小到 mother，测试跑得快。"""
+    src = Image.open(io.BytesIO(make_png(seed, size=mother))).convert("RGB")
+    iw, ih = src.size
+    files, buf = [], io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+        for w_in, h_in in ((30, 40), (40, 50), (50, 60), (60, 80)):
+            total_w, total_h = w_in * 2.5 + 2 * bleed_cm, h_in * 2.5 + 2 * bleed_cm
+            ratio = total_w / total_h
+            cw, ch = (round(ih * ratio), ih) if ratio <= iw / ih else (iw, round(iw / ratio))
+            left, top = (iw - cw) // 2, (ih - ch) // 2
+            jpg = io.BytesIO()
+            src.crop((left, top, left + cw, top + ch)).save(jpg, format="JPEG", quality=quality, subsampling=0)
+            name = f"{code}_{w_in}x{h_in}.jpg"
+            zf.writestr(name, jpg.getvalue())
+            files.append({
+                "name": name, "inches": [w_in, h_in], "finishedCm": [w_in * 2.5, h_in * 2.5],
+                "totalCm": [total_w, total_h], "bleedCm": bleed_cm, "px": [cw, ch],
+                "bleedPx": [round(cw * bleed_cm / total_w), round(ch * bleed_cm / total_h)],
+                "dpi": round(ch / (total_h / 2.54), 1), "bytes": len(jpg.getvalue()),
+            })
+    meta = {
+        "zip": f"{code}_规格图案.zip", "historyId": 900, "files": files, "sourcePx": [1856, 2304],
+        "placement": {"scale": 0.85, "box": [0.08917, 0.075, 0.82167, 0.85]},
+        "outpaint": {"model": "gpt-image-2.5-sunburst", "modelRoute": None, "px": [iw // 2, ih // 2],
+                     "elapsedSec": 1.0, "cached": False},
+        "upscale": {"engine": "topaz", "modelId": "topaz/upscale/image/precision", "fallbackFrom": [], "attempts": 1,
+                    "px": [iw, ih], "elapsedSec": 1.0, "cached": False},
+        "iccKept": False,
+    }
+    return {"zip": buf.getvalue(), "meta": meta}
+
+
 def crop_fit_reply(
     width: int,
     height: int,
@@ -975,6 +1013,11 @@ class FakeProvider:
         self.mooya_edit_read: str | None = None
         self.mooya_edit_fail: dict[str, int] = {}
         self.mooya_edit_size: tuple[int, int] | None = None
+        # 假 mooya 规格图案包（/spec-pack，规格图 temu.listed.sizes.engine: spec_pack）：回 spec_pack_reply 的 ZIP 和
+        # X-Spec-Pack 头。每次请求的 {meta, client, sha256} 记在 mooya_spec_requests；HTTP 失败用 mooya_fail["spec"] = 状态码；
+        # mooya_spec_reply(回包) 可以就地改回包（测对不上的包）
+        self.mooya_spec_requests: list[dict[str, Any]] = []
+        self.mooya_spec_reply: Any = None
         self.mooya_presets = ["pod_blanket", "pod_blanket_2d"]
         # 新建的任务 failed 时一张图都没有（否则 failed 也带图，按缺图算）
         self.mooya_no_images = False
@@ -1449,6 +1492,24 @@ class FakeProvider:
         if self.mooya_fit_reply is not None:
             self.mooya_fit_reply(reply)
         return httpx.Response(200, json=reply)
+
+    def _mooya_spec(self, request: httpx.Request, client_name: str) -> httpx.Response:
+        """假 mooya 规格图案包：回 ZIP 字节 + X-Spec-Pack 头（spec_pack_reply）。调用方已持有 self.lock。"""
+        meta = json.loads(multipart_part(request, "meta"))
+        data = multipart_part(request, "image")
+        self.mooya_spec_requests.append(
+            {"meta": meta, "client": client_name, "sha256": hashlib.sha256(data).hexdigest()}
+        )
+        if self.mooya_fail.get("spec"):
+            return httpx.Response(self.mooya_fail["spec"], json={"error": "扩图没成：fake"})
+        reply = spec_pack_reply(meta["code"], float(meta["bleed_cm"]), int(meta["jpeg_quality"]))
+        if self.mooya_spec_reply is not None:
+            self.mooya_spec_reply(reply)
+        return httpx.Response(
+            200,
+            content=reply["zip"],
+            headers={"Content-Type": "application/zip", "X-Spec-Pack": json.dumps(reply["meta"], ensure_ascii=True)},
+        )
 
     def _mooya_edit(self, request: httpx.Request, client_name: str) -> httpx.Response:
         """假 mooya 直接编辑：回一张同尺寸的 PNG（base64）和核对结果（同 mooya service_direct_edit.payload）。调用方已持有 self.lock。"""
@@ -1936,6 +1997,8 @@ class FakeProvider:
                 return self._mooya_temu(request, method, path, client_name, tenant)
             if method == "POST" and path == "/crop-line-fit":
                 return self._mooya_fit(request, client_name)
+            if method == "POST" and path == "/spec-pack":
+                return self._mooya_spec(request, client_name)
             if method == "POST" and path == "/direct-edit":
                 return self._mooya_edit(request, client_name)
             if method == "POST" and path == "/pattern-dna/compile":

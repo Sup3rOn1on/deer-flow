@@ -8,7 +8,7 @@
   attempts）；效果图不核对。
 - 裁尺寸：订单尺寸对应一个比例（30x40、60x80 = 3:4，40x50 = 4:5，50x60 = 5:6；原图是横的就横过来），交 mooya 叠线逐档裁切
   （同规格图，只送这一个比例、keep_tolerance 0），照 plan 裁、拉到精确比例，不放大；判档失败、连不上按拉伸兜底。
-  开着 temu.listed.sizes.bleed_cm 时再按订单尺寸四边加出血（bleed.py，边框沿法线拉开），同规格图。
+  开着 temu.listed.sizes.bleed_cm 时再按订单尺寸四边加出血（bleed.py，镜像外扩），同规格图。
   成图、效果图都出 JPG（pattern_jpg.quality，4:4:4）。
 - 存发：「货号_定制_50x60.jpg」「货号_定制_效果图.jpg」存进 exports/custom-orders/、传 OSS、签链接；一张「定制成图｜货号」
   （尺寸、内容、怎么裁的、文字核对、两张缩略图、下载按钮）+ 两个文件，只发给要图的人；没做成的发一张说明卡。
