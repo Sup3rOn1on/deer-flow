@@ -6,6 +6,8 @@
   选中时在候选表勾了「2D 标签」的款（label2d.py）用 `mooya.preset_2d`（缺省 pod_blanket_2d，mooya 入包时给场景图加
   「2D flat printing」），其余 `mooya.preset`；勾了 `mooya.fold_stores` 里的店（1店）的款换成对应的折叠预设，多出一张
   礼品折叠图（gift_fold.py，2026-12-10）。预设记在 scene_sets.preset，自愈 / 手动重出沿用记下的选择。
+  地毯素材（rug.py，2026-12-18：扩出来的 2:3 画布，assets.status = rug）也是出套图的对象，一律用 `mooya.preset_rug`
+  （缺省 pod_rug），不走 2D 标签 / 礼品折叠；自愈不跑毛毯图位校验，缺图按 mooya 的 expected / actual 判。
 - 推进 `sync`（后台 `podctl scenes sync`，租约 scenes_syncer，同一时刻只有一个进程）：同时最多
   `scenes.max_in_flight` 款在 mooya 上出图（停着等人工 / 已暂停的不算，刚停下时按任务发「套图等人工」卡片）；
   排着的按 `scenes.queue_order` 交（缺省 day_person：先交更早那天上传的、同一天按人轮流，见 fair_order）；
@@ -51,6 +53,7 @@ from . import (
     labels,
     lease,
     mooya,
+    rug,
     store,
     table_registry,
     trace,
@@ -59,7 +62,6 @@ from .context import Ctx
 from .db import log_event, next_id
 from .oss import OSSError
 from .stages.common import StageError, task_label
-from .stages.plan import asset_label_of
 from .util import dumps, iso, loads, now_iso, parse_iso, sha256_bytes, utcnow
 
 STATUS_LABELS = {
@@ -200,16 +202,22 @@ def latest_sets(
 
 
 def approved_assets(
-    ctx: Ctx, *, seed_id: str | None = None, asset_ids: list[str] | None = None
+    ctx: Ctx,
+    *,
+    seed_id: str | None = None,
+    asset_ids: list[str] | None = None,
+    rug_assets: bool = True,
 ) -> list[dict[str, Any]]:
-    """选中、已入库（S10，assets.status = archived）的款（出套图的对象），按批次、方向、素材排。"""
+    """选中、已入库（S10，assets.status = archived）的款和在用的地毯素材（assets.status = rug）：出套图的对象，
+    按批次、方向、素材排。rug_assets=False 只要毛毯的款（毛毯候选表表顶的套图行这类毛毯侧的查询用）。"""
+    statuses = ("archived", rug.RUG_STATUS) if rug_assets else ("archived",)
     sql = (
         "SELECT a.asset_id, a.path, a.variant_id, v.batch_id, f.seed_id FROM assets a"
         " JOIN variants v ON v.variant_id = a.variant_id"
         " JOIN families f ON f.family_id = v.family_id AND f.family_version = v.family_version"
-        " WHERE a.human_decision = 'approved' AND a.status = 'archived'"
+        f" WHERE a.human_decision = 'approved' AND a.status IN ({_marks(statuses)})"
     )
-    params: list[Any] = []
+    params: list[Any] = list(statuses)
     if seed_id:
         sql += " AND f.seed_id = ?"
         params.append(seed_id)
@@ -220,9 +228,9 @@ def approved_assets(
     return [dict(r) for r in ctx.db.q(sql, tuple(params))]
 
 
-def seed_counts(ctx: Ctx) -> dict[str, dict[str, int]]:
-    """每个任务（参考图）的套图进度：选中几款、出完 / 在出 / 没出成 / 还差几款没出。"""
-    approved = approved_assets(ctx)
+def seed_counts(ctx: Ctx, *, rug_assets: bool = True) -> dict[str, dict[str, int]]:
+    """每个任务（参考图）的套图进度：选中几款、出完 / 在出 / 没出成 / 还差几款没出（rug_assets=False 不算地毯素材）。"""
+    approved = approved_assets(ctx, rug_assets=rug_assets)
     latest = latest_sets(ctx, [a["asset_id"] for a in approved])
     out: dict[str, dict[str, int]] = defaultdict(
         lambda: {
@@ -280,7 +288,8 @@ def enqueue(
 ) -> dict[str, Any]:
     """给选中的款入队出套图。正在出的不重复入队；出完过的要 force；没出成 / 停掉的看 retry_failed。
     选中时勾了「2D 标签」的款（label2d.wanted）用 mooya.preset_2d，其余用 mooya.preset；勾了 mooya.fold_stores 里的店的款
-    （gift_fold.wanted）换成对应的折叠预设。预设记在这一套上，交的时候照它交。"""
+    （gift_fold.wanted）换成对应的折叠预设；地毯素材一律 mooya.preset_rug（不看 2D 标签 / 折叠）。
+    预设记在这一套上，交的时候照它交。"""
     if not enabled(ctx):
         raise StageError("scenes.enabled 为 false：套图没有打开")
     if not seed_id and not asset_ids:
@@ -305,8 +314,10 @@ def enqueue(
             continue
         queue.append(asset)
     preset_plain = str(ctx.setting("mooya.preset") or "pod_blanket")
-    labelled = label2d.wanted(ctx, [a["asset_id"] for a in queue])
-    folded = gift_fold.wanted(ctx, [a["asset_id"] for a in queue])
+    rugs = rug.rug_assets(ctx, [a["asset_id"] for a in queue])
+    blankets = [a["asset_id"] for a in queue if a["asset_id"] not in rugs]
+    labelled = label2d.wanted(ctx, blankets)
+    folded = gift_fold.wanted(ctx, blankets)
     queued = []
     now = now_iso()
     with ctx.db.tx() as conn:
@@ -325,7 +336,9 @@ def enqueue(
             set_id = next_id(conn, "scene")
             with_label = asset["asset_id"] in labelled
             with_fold = asset["asset_id"] in folded
-            if with_fold:
+            if asset["asset_id"] in rugs:
+                preset = rug.preset(ctx)
+            elif with_fold:
                 preset = gift_fold.preset(ctx, label_2d=with_label)
             else:
                 preset = label2d.preset(ctx) if with_label else preset_plain
@@ -1262,8 +1275,12 @@ def _heal_plan(ctx: Ctx, row: dict[str, Any]) -> str | None:
     retry_limit = int(ctx.setting("scenes.auto_retry_failed", 1) or 0)
     can_resubmit = _heal_resubmits(ctx, row["asset_id"]) < retry_limit
     if row["status"] == "partial":
+        if temu_assets.is_rug_set(ctx, row["set_id"]):
+            # 地毯套图不跑毛毯图位校验（10 张、04 / 05、尺码图）：mooya 说出齐了（actual ≥ expected）就不用补
+            if not _short(row):
+                return None
         # 折叠预设的套图缺礼品折叠图也算缺：图位校验不看这张，补缺图要补上它（1店第 1 张用它）
-        if not temu_assets.slot_check(ctx, row["set_id"]) and not temu_assets.fold_missing(ctx, row):
+        elif not temu_assets.slot_check(ctx, row["set_id"]) and not temu_assets.fold_missing(ctx, row):
             return None
         if (
             int(heal.get(mooya.ACTION_REGENERATE_MISSING) or 0) < HEAL_MISSING_MAX
@@ -1285,6 +1302,12 @@ def _heal_plan(ctx: Ctx, row: dict[str, Any]) -> str | None:
         ):
             return mooya.ACTION_RESUME
     return None
+
+
+def _short(row: dict[str, Any]) -> bool:
+    """按 mooya 的读数这一套缺图：出了的场景图少于要出的；mooya 没给要出几张时按缺图算（它判的 partial）。"""
+    expected = int(row.get("expected") or 0)
+    return not expected or int(row.get("actual") or 0) < expected
 
 
 def heal_targets(ctx: Ctx) -> list[tuple[dict[str, Any], str]]:
@@ -1529,7 +1552,7 @@ def zip_entries(ctx: Ctx, row: dict[str, Any]) -> list[tuple[str, str]]:
     asset_id = row["asset_id"]
     entries: list[tuple[str, str]] = []
     if asset:
-        entries.append((asset["path"], f"{asset_label_of(ctx, asset_id)}_设计图"))
+        entries.append((asset["path"], f"{labels.asset(ctx, asset_id)}_设计图"))
     files = delivery_files(ctx, row["set_id"])
     if files:
         entries += [(f["path"], Path(f["file_name"]).stem) for f in files if f["path"]]
@@ -1944,6 +1967,7 @@ def status(ctx: Ctx, seed_id: str | None = None) -> dict[str, Any]:
         "preset_2d": label2d.preset(ctx),
         "preset_fold": gift_fold.preset(ctx, label_2d=False),
         "preset_2d_fold": gift_fold.preset(ctx, label_2d=True),
+        "preset_rug": rug.preset(ctx),
         "fold_stores": sorted(gift_fold.stores(ctx)),
         "counts": dict(Counter(r["status"] for r in items)),
         "seeds": {k: v for k, v in per_seed.items() if not seed_id or k == seed_id},

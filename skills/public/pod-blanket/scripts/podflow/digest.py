@@ -15,6 +15,8 @@
   `report daily` 都给它。
 - 不再发：每小时待办、人发起的事做完的一行、改图一行、失败红卡（出图 / 套图 / 上架）、异常提醒。
   `report todo` 仍可手动看待办和上架要你看的。
+- 地毯（2026-12-18，feature-plans/pod-rug）：地毯货号的新动销卡片照发，规格图那一行写「地毯规格图暂不支持」（size_packs 记
+  skipped，不等包、不发压缩包）；`report todo` 的待挑选只算毛毯候选表，地毯候选表的待选另起一段（有才写）。
 - 调度（`run_schedule`）：网关定时器每分钟的 `tick --auto` 调；先试着把没发完的新动销补发，再到点发报告。
   报告时刻记在 meta（先记再发，发失败不重试）。第一次打开时只记下最近一个时刻、不补发。最后调每日销量
   （`daily_sales.run_schedule`，2026-11-13；11-17 起等昨天的单在妙手里到齐再推「昨日销量」，最晚 10:00）
@@ -318,6 +320,13 @@ def _table_link(ctx: Ctx, seed_id: str) -> str | None:
         return None
 
 
+def _rug_table_link(ctx: Ctx, seed_id: str) -> str | None:
+    """这个任务的地毯候选表（rug_tables 记下的链接；还没建为 None）。"""
+    if not feishu_table.enabled(ctx):
+        return None
+    return ctx.db.scalar("SELECT url FROM rug_tables WHERE seed_id = ?", (seed_id,)) or None
+
+
 def _parked(ctx: Ctx) -> list[dict[str, Any]]:
     """停在 mooya 等人工 / 已暂停的款（同一款只看最近一套）。"""
     if not scenes.enabled(ctx):
@@ -359,9 +368,11 @@ def todo_items(
     kinds: list[str] | tuple[str, ...] = TODO_KINDS,
     task_list: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """现在的待办：{pick: [...], download: [...], parked: [...], count, signature}。task_list 可传已查好的任务列表。"""
+    """现在的待办：{pick: [...], rug_pick: [...], download: [...], parked: [...], count, signature}。task_list 可传已查好的
+    任务列表。pick 是毛毯候选表的待选（裂变图，计数不含地毯款）；rug_pick 是地毯候选表的待选（任务计数 rug_pending）。"""
     items = task_list if task_list is not None else tasks.summaries(ctx)
     pick: list[dict[str, Any]] = []
+    rug_pick: list[dict[str, Any]] = []
     download: list[dict[str, Any]] = []
     for task in items:
         if task.get("archived"):
@@ -376,6 +387,16 @@ def todo_items(
                     "pending": pending,
                     "unfinished": int(counts.get("jobs_unfinished") or 0),
                     "url": _table_link(ctx, task["seed_id"]),
+                }
+            )
+        rug_pending = int(counts.get("rug_pending") or 0)
+        if "pick" in kinds and rug_pending:
+            rug_pick.append(
+                {
+                    "seed_id": task["seed_id"],
+                    "label": _task_label(task),
+                    "pending": rug_pending,
+                    "url": _rug_table_link(ctx, task["seed_id"]),
                 }
             )
         if "download" in kinds:
@@ -394,24 +415,26 @@ def todo_items(
                     }
                 )
     pick.sort(key=lambda p: (-p["pending"], p["seed_id"]))
+    rug_pick.sort(key=lambda p: (-p["pending"], p["seed_id"]))
     parked = _parked(ctx) if "parked" in kinds else []
     listing_items = _listing_alerts(ctx) if "listing" in kinds else []
-    signature = sha256_text(
-        canonical_json(
-            {
-                "pick": [[p["seed_id"], p["pending"]] for p in pick],
-                "download": [[d["seed_id"], d["batch_id"], d["items"]] for d in download],
-                "parked": [p["set_id"] for p in parked],
-                "listing": [[x["asset_id"], x["store"], x["kind"]] for x in listing_items],
-            }
-        )
-    )[:16]
+    shape: dict[str, Any] = {
+        "pick": [[p["seed_id"], p["pending"]] for p in pick],
+        "download": [[d["seed_id"], d["batch_id"], d["items"]] for d in download],
+        "parked": [p["set_id"] for p in parked],
+        "listing": [[x["asset_id"], x["store"], x["kind"]] for x in listing_items],
+    }
+    if rug_pick:
+        # 没有地毯待选时签名和以前一样（不因为加了这一项就重发一次待办）
+        shape["rug_pick"] = [[p["seed_id"], p["pending"]] for p in rug_pick]
+    signature = sha256_text(canonical_json(shape))[:16]
     return {
         "pick": pick,
+        "rug_pick": rug_pick,
         "download": download,
         "parked": parked,
         "listing": listing_items,
-        "count": len(pick) + len(download) + len(parked) + len(listing_items),
+        "count": len(pick) + len(rug_pick) + len(download) + len(parked) + len(listing_items),
         "signature": signature,
     }
 
@@ -508,6 +531,16 @@ def _todo_lines(todo: dict[str, Any], *, bold: bool = True) -> list[str]:
             link = f" [候选表]({p['url']})" if p["url"] else ""
             lines.append(f"- {p['label']}：{p['pending']} 张（{state}）{link}")
         rest = pick[SHOWN:]
+        if rest:
+            lines.append(f"- 另 {len(rest)} 个任务共 {sum(p['pending'] for p in rest)} 张：在任务列表里看")
+    rug_pick = todo.get("rug_pick") or []
+    if rug_pick:
+        total = sum(p["pending"] for p in rug_pick)
+        lines.append(head(f"地毯待挑选 {len(rug_pick)} 个任务 · {total} 张"))
+        for p in rug_pick[:SHOWN]:
+            link = f" [地毯候选表]({p['url']})" if p["url"] else ""
+            lines.append(f"- {p['label']}：{p['pending']} 张{link}")
+        rest = rug_pick[SHOWN:]
         if rest:
             lines.append(f"- 另 {len(rest)} 个任务共 {sum(p['pending'] for p in rest)} 张：在任务列表里看")
     download = todo["download"]
@@ -1037,10 +1070,13 @@ def _pack_waiting(ctx: Ctx, event: dict[str, Any], pack: dict[str, Any] | None, 
 
 
 def _pack_lines(ctx: Ctx, pack: dict[str, Any] | None) -> list[str]:
-    """卡片上规格图那一两行：做好了写拉伸还是裁切、为什么；还在做、没做成各一句；没开、没有图案不写。"""
+    """卡片上规格图那一两行：做好了写拉伸还是裁切、为什么；还在做、没做成各一句；地毯货号写「地毯规格图暂不支持」；
+    没开、没有图案不写。"""
     from . import size_packs  # 同上
 
     state = (pack or {}).get("state")
+    if state == size_packs.SKIPPED:
+        return [f"- {size_packs.RUG_REASON}"]
     if pack is None or state == "none":
         return []
     if state == "ok":
@@ -1090,10 +1126,15 @@ def _first_sale_card(
 
 
 def _pack_card(ctx: Ctx, event: dict[str, Any], pack: dict[str, Any]) -> dict[str, Any]:
-    """新动销卡片发出去时规格图还没做好，做好（或没做成）后补的那张「规格图案｜货号」。"""
+    """新动销卡片发出去时规格图还没做好，做好（或没做成）后补的那张「规格图案｜货号」；地毯货号（对话框里要的）写不做的原因。"""
+    from . import size_packs  # 规格图案依赖已上架的款，放到用时再导入
+
     who = _who(event["code"], event.get("store") or "")
     ok = pack.get("state") == "ok"
-    lines = [f"- {who} 的规格图{'做好了' if ok else '没做成'}", *_pack_lines(ctx, pack)]
+    if pack.get("state") == size_packs.SKIPPED:
+        lines = [f"- {who} 是地毯款：{size_packs.RUG_REASON}"]
+    else:
+        lines = [f"- {who} 的规格图{'做好了' if ok else '没做成'}", *_pack_lines(ctx, pack)]
     if pack.get("state") == "none":
         lines.append(f"- {clip(pack.get('last_error') or '这款没有图案', 80)}")
     return _card(
@@ -1307,7 +1348,7 @@ def send_pack(ctx: Ctx, code: str, targets: list[dict[str, Any]] | None = None) 
     from . import listed_table, size_packs  # 已上架的款、规格图案依赖本模块的上游，放到用时再导入
 
     pack = size_packs.get(ctx, code)
-    if not pack or pack.get("state") not in ("ok", "gave_up", "none"):
+    if not pack or pack.get("state") not in ("ok", "gave_up", "none", size_packs.SKIPPED):
         return {"sent": False, "reason": "规格图案包还没做好"}
     found = listed_table.rows(ctx, code=code)
     event: dict[str, Any] = {"code": code, "store": _store_name(found[0]) if found else ""}

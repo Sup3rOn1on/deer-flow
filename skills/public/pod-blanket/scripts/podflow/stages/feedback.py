@@ -22,10 +22,14 @@ def _ratio(num: int, den: int) -> float | None:
 
 
 def batch_metrics(ctx: Ctx, batch_id: str) -> dict[str, Any]:
+    from .. import rug  # 地毯模块经 labels 依赖策划模块，用时再导入
+
+    # 地毯素材（job / variant 同原图）不是这一批出的图，不进批次指标
     assets = [
         dict(r)
         for r in ctx.db.q(
-            "SELECT a.* FROM assets a JOIN jobs j ON j.job_id = a.job_id WHERE j.batch_id = ?",
+            "SELECT a.* FROM assets a JOIN jobs j ON j.job_id = a.job_id"
+            f" WHERE j.batch_id = ? AND {rug.NOT_RUG}",
             (batch_id,),
         )
     ]
@@ -113,6 +117,8 @@ def batch_metrics(ctx: Ctx, batch_id: str) -> dict[str, Any]:
 
 
 def _variant_summaries(ctx: Ctx, batch_id: str) -> list[dict[str, Any]]:
+    from .. import rug  # 地毯模块经 labels 依赖策划模块，用时再导入
+
     out = []
     # 只统计出过图的方向：人挑选时没选的候选不建任务
     for v in ctx.db.q(
@@ -121,9 +127,10 @@ def _variant_summaries(ctx: Ctx, batch_id: str) -> list[dict[str, Any]]:
         (batch_id,),
     ):
         plan = loads(v["plan_json"], {}) or {}
+        # 地毯素材的选中是地毯那边的结论，不算这个方向的人工选款
         assets = ctx.db.q(
-            "SELECT asset_id, model, slot_id, status, qc_json, human_decision FROM assets"
-            " WHERE variant_id = ? AND status != 'superseded'",
+            "SELECT asset_id, model, slot_id, status, qc_json, human_decision FROM assets a"
+            f" WHERE variant_id = ? AND status != 'superseded' AND {rug.NOT_RUG}",
             (v["variant_id"],),
         )
         noted = reasons.for_assets(ctx, [a["asset_id"] for a in assets])

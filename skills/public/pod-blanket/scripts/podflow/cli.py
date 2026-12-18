@@ -59,6 +59,8 @@ from . import (
     reasons,
     report,
     review,
+    rug,
+    rug_canvas,
     scenes,
     shelf,
     size_packs,
@@ -680,6 +682,7 @@ def cmd_tick(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
 def _auto_tick(ctx: Ctx) -> dict[str, Any]:
     """网关定时器每分钟调一次：到了巡检间隔才巡检（有异常发卡片），到了日报时刻每天发一次日报；
     精简通知（notify.style: brief）时不发巡检卡和日报，改由 digest.run_schedule 按点发动销报告；待办不再自动发。
+    地毯（rug.enabled）跟巡检间隔走：给新任务要地毯表（rug.auto_want）、拉起排着的扩图（rug_canvas.kick）。
     当天仪表盘不跟巡检间隔走，每分钟看一眼，满 dashboard.refresh_minutes（缺省 5）才拉起同步。规格图案包（size_packs）
     和 mooya 底账（满 temu.listed.pull_minutes 拉起 `temu listed pull --due`）也每分钟看一眼；拆解 / 策划瞬时失败的自动重跑
     （auto_retry）和规格图对账（size_packs.reconcile）跟巡检间隔走；「下载图案」转 JPG 也跟巡检间隔走，放在巡检段最后。
@@ -708,6 +711,18 @@ def _auto_tick(ctx: Ctx) -> dict[str, Any]:
         sync_task = store.kick(ctx)
         if sync_task:
             out["storage_sync"] = sync_task["task_id"]
+        # 地毯（rug.enabled）：开关打开以后上传的新任务要一张地毯候选表（放在拉起表格同步之前，这一轮就去建）；
+        # 排着的扩图（连不上 / 5xx 停下的、隔一阵再领的）拉起后台接着扩
+        try:
+            wanted = rug.auto_want(ctx)
+            canvases = rug_canvas.kick(ctx)
+        except Exception as exc:  # noqa: BLE001 - 地毯出错不挡巡检
+            out["rug_error"] = f"{type(exc).__name__}: {exc}"[:300]
+        else:
+            if wanted:
+                out["rug_tables"] = wanted
+            if canvases:
+                out["rug_canvases"] = True
         # 选款表、候选表：补漏、补上原图已传好的下载链接、续签快到期的链接。有没有活由后台自己判断（要十几到三十几秒）
         table_task = feishu_table.kick_check(ctx)
         if table_task:
@@ -1154,7 +1169,33 @@ def cmd_table(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
         _check_seed(args.seed)
         refreshed = {"refresh": candidates.refresh_reasons(ctx, args.seed)} if args.refresh else {}
         return {**reasons.summary(ctx, args.seed), **refreshed}
+    if args.table_cmd == "rug-add":
+        _check_seed(args.seed, required=True)
+        from . import rug_tables  # 地毯候选表依赖候选表模块，用时再导入
+
+        return rug_tables.add_table(ctx, args.seed, by=args.by or RUG_ADD_BY)
     raise StageError(f"未知子命令 {args.table_cmd}")
+
+
+# `table rug-add` 没写 --by 时记的人
+RUG_ADD_BY = "chat"
+
+
+def cmd_rug(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
+    """地毯（rug.py）：canvases 交 mooya 扩图建地毯素材（巡检和地毯表选中时自动拉起）；status 看开关、扩图进度。"""
+    if args.rug_cmd == "canvases":
+        if args.detach:
+            if not rug.enabled(ctx):
+                raise StageError("rug.enabled 为 false：地毯没有打开")
+            if _running_task(ctx, rug_canvas.BG_KIND) or lease.active(ctx, rug_canvas.LEASE_KEY):
+                raise StageError("扩图进程已经在跑：排着的它会接着扩")
+            return _spawn_self(ctx, kind=rug_canvas.BG_KIND, subject=None, notify_on_finish=False)
+        retried = rug_canvas.retry(ctx) if args.retry else None
+        out = rug_canvas.sync(ctx, once=args.once)
+        return {**out, "retried": retried} if retried is not None else out
+    if args.rug_cmd == "status":
+        return rug_canvas.status(ctx)
+    raise StageError(f"未知子命令 {args.rug_cmd}")
 
 
 _ASSET_RE = re.compile(r"IMG\d+")
@@ -1887,12 +1928,16 @@ def _listed_sizes(ctx: Ctx, args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _require_listed(ctx: Ctx, text: str) -> str:
-    """规格图只给已上架的款做：返回货号的规范写法（不分大小写）；不在底账就报错，不建 size_packs 行。"""
+    """规格图只给已上架的款做：返回货号的规范写法（不分大小写）；不在底账、是地毯款（size_packs.refusal）就报错，
+    不建 size_packs 行。"""
     from . import lookup  # 认货号的写法（不分大小写）在查询模块
 
     code = lookup.resolve_code(ctx, text.strip()) or text.strip()
     if not listed_table.rows(ctx, code=code):
         raise StageError(f"{code} 不在已上架的款里：{lookup.NOT_IN_LEDGER}；进了底账才能做规格图")
+    refused = size_packs.refusal(ctx, code)
+    if refused:
+        raise StageError(refused)
     return code
 
 
@@ -2892,6 +2937,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="先重读候选表里的原因（验收时会自动读，之后补填的可以用它马上读进来）",
     )
+    tbra = tbs.add_parser(
+        "rug-add",
+        help="给这个任务加一张地毯候选表（rug.enabled 打开以前上传的老任务按需加；新任务自动建），同一批裂变图，下一次表格同步建好",
+    )
+    tbra.add_argument("--seed", required=True, help="任务（参考图）编号，如 S01")
+    tbra.add_argument("--by", help="谁要的（飞书 feishu:ou_…）；不写记 chat")
     dbp = sub.add_parser(
         "dashboard",
         help="每日仪表盘（dashboard.enabled）：周表格里每天的文件夹放一个「11-04 仪表盘」统计图，整体 / 店铺 / 上传人",
@@ -3006,6 +3057,19 @@ def build_parser() -> argparse.ArgumentParser:
         default="chat",
         help="从哪标的：chat = POD 对话（缺省），card = 卡片按钮",
     )
+    rgp = sub.add_parser(
+        "rug",
+        help="POD 地毯（rug.enabled）：地毯选中的原图交 mooya 扩成 2:3 画布、建地毯素材，再领号、出地毯套图、上架",
+    )
+    rgs = rgp.add_subparsers(dest="rug_cmd", required=True)
+    rgc = rgs.add_parser(
+        "canvases",
+        help="交排着的扩图（rug.outpaint.max_in_flight 张一起），扩好建地毯素材、按勾的地毯店定店（地毯表选中时和巡检会自动拉起）",
+    )
+    rgc.add_argument("--once", action="store_true", help="只扩一批就退出")
+    rgc.add_argument("--retry", action="store_true", help="先把没扩成的放回排队、次数清零")
+    rgc.add_argument("--detach", action="store_true")
+    rgs.add_parser("status", help="开关、地毯店、扩图配置，扩图各状态几张、在途 / 没扩成的明细、mooya 配置错误")
     pa = sub.add_parser("pause")
     pa.add_argument("--reason")
     re_ = sub.add_parser("resume")
@@ -3285,6 +3349,7 @@ HANDLERS = {
     "table": cmd_table,
     "dashboard": cmd_dashboard,
     "scenes": cmd_scenes,
+    "rug": cmd_rug,
     "pause": cmd_pause,
     "resume": cmd_resume,
     "trial": cmd_trial,

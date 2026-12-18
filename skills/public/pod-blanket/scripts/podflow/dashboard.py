@@ -23,6 +23,9 @@
   上次刷新之后那天选的款又有新动作的日子，上次刷新已过 dashboard.refresh_minutes（缺省 5）时，后台跑 `dashboard sync`。
   前一天到第二天本地 09:00 才定稿；已定稿的日子只写数变了的行。要建周表格 / 那天的文件夹时拿选款表同步的租约，表格同步在跑时
   这一轮先不建。
+- 地毯（2026-12-18，feature-plans/pod-rug）：地毯店（category: rug，两个品类的店都叫「1店」）按店铺 key 各算一行，选中卡写
+  「1店地毯选中」；整体一行的选中、自动化上架（含本周 / 累计）只算毛毯（不含地毯素材），地毯另记「地毯选中」「地毯自动化上架
+  （按选中日）」（只在整体一行，配了地毯店时仪表盘多两张卡）；人员一行照旧，毛毯、地毯都算给勾的人；套图、流水线的快照不分品类。
 """
 
 from __future__ import annotations
@@ -121,8 +124,9 @@ DIM_VIEWS = {
 }
 # 旧视图名 → 新视图名（升级时原地改名，视图 id 不变）
 RENAMED_VIEWS = {"按上传人": "按人员"}
-# 两张表的列改了就加一（ensure_week_tables 把已建的表升上来：按 RENAMED_FIELDS 原地改名、补缺的列、删 DROPPED_FIELDS）
-FIELDS_VERSION = 5
+# 两张表的列改了就加一（ensure_week_tables 把已建的表升上来：按 RENAMED_FIELDS 原地改名、补缺的列、删 DROPPED_FIELDS）。
+# 版本 6（2026-12-18，pod-rug）：加「地毯选中」「地毯自动化上架（按选中日）」，整体一行的选中 / 上架只算毛毯（说明跟着改）
+FIELDS_VERSION = 6
 # 版本 2（2026-11-05 用户定）：裂变出图和套图生成分开叫，自动化上架和精作上架分开写（版本 1 的列名 → 版本 2 的列名）
 RENAMED_V2 = {
     "新方向": "裂变方向",
@@ -214,7 +218,15 @@ METRICS: tuple[Metric, ...] = (
         FLOW,
         (OV, ST, UP),
         "这一天候选表里勾了店铺、过了 5 分钟犹豫期还勾着的（款）：整体和人员一款只算一次（算给勾的人），就是交去做套图的"
-        "款数；店铺行是勾了这家店的款数；后来取消的不算",
+        "款数；整体一行只算毛毯（地毯款记在「地毯选中」），人员一行毛毯、地毯都算；店铺行是勾了这家店的款数（地毯店那一行"
+        "就是地毯）；后来取消的不算",
+    ),
+    Metric(
+        "rug_picked",
+        "地毯选中",
+        FLOW,
+        (OV,),
+        "这一天地毯候选表里选中、扩好 2:3 画布定下店铺的地毯款（款，按人勾的那一刻算）；整体一行的「选中」不含它们",
     ),
     Metric(
         "rejected",
@@ -310,7 +322,14 @@ METRICS: tuple[Metric, ...] = (
         FLOW,
         (OV, ST, UP),
         "这一天选中的款里已经在 Temu 上架的（款 × 店）：候选表勾店铺 → 套图 → mooya 自动上架；哪天上的架都记回选中"
-        "那天、算给勾的人，所以前几天的数会随上架继续涨",
+        "那天、算给勾的人，所以前几天的数会随上架继续涨；整体一行只算毛毯（地毯记在「地毯自动化上架」）",
+    ),
+    Metric(
+        "rug_listed",
+        "地毯自动化上架（按选中日）",
+        FLOW,
+        (OV,),
+        "这一天选中的地毯款里已经在 Temu 上架的（款 × 店），同「自动化上架」记回选中那天；整体一行的「自动化上架」不含它们",
     ),
     Metric(
         "crafted",
@@ -345,7 +364,7 @@ METRICS: tuple[Metric, ...] = (
         "本周自动化上架（按选中日）",
         TOTAL,
         (OV, ST),
-        "这一周周一到这一天选中的款里已经上架的（款 × 店），不含精作款",
+        "这一周周一到这一天选中的款里已经上架的（款 × 店），不含精作款；整体一行不含地毯款（看地毯店那一行）",
     ),
     Metric(
         "week_crafted",
@@ -359,7 +378,7 @@ METRICS: tuple[Metric, ...] = (
         "累计自动化上架",
         TOTAL,
         (OV, ST),
-        "到这一天为止选中的款里已经上架的（款 × 店），不含精作款",
+        "到这一天为止选中的款里已经上架的（款 × 店），不含精作款；整体一行不含地毯款（看地毯店那一行）",
     ),
     Metric(
         "total_crafted",
@@ -463,9 +482,13 @@ def check_day(text: str) -> str:
 # ---------------------------------------------------------------- 统计
 
 
+# 地毯素材的这几个指标整体一行记到地毯那一列（没有的不记整体）；店铺、人员照常
+RUG_OVERALL = {"picked": "rug_picked", "listed": "rug_listed", "week_listed": None, "total_listed": None}
+
+
 class _Tally:
     """按整体 / 店铺 / 人员累加；每个指标只记进它有的那几维。人员缺省按 seed_id 找上传人，person 给了就算给这个人
-    （勾的人、点「选款完成」的人）。"""
+    （勾的人、点「选款完成」的人）。rug：这是地毯素材的数，整体一行记到 RUG_OVERALL 那一列（整体的毛毯计数不含它）。"""
 
     def __init__(self, owners: dict[str, str], program: frozenset[str] = frozenset()) -> None:
         self.owners = owners
@@ -483,9 +506,13 @@ class _Tally:
         store_key: str | None = None,
         person: str | None = None,
         n: int = 1,
+        rug: bool = False,
     ) -> None:
         dims = self.dims[metric]
-        self.overall[metric] += n
+        if not rug:
+            self.overall[metric] += n
+        elif RUG_OVERALL.get(metric):
+            self.overall[RUG_OVERALL[metric]] += n
         if store_key and ST in dims:
             self.stores[store_key][metric] += n
         if UP in dims:
@@ -528,9 +555,11 @@ class _Pick:
 
 class _Picks:
     """store_listings 一次读完：每一行（款 × 店）和每一款的选中。first 只看没取消的（选中就是它）；一款的店都取消了，
-    套图仍记回最早勾的那一次（any），只是不算进选中。"""
+    套图仍记回最早勾的那一次（any），只是不算进选中。rugs 是其中的地毯素材（整体一行另记）。"""
 
     def __init__(self, ctx: Ctx, program: frozenset[str] = frozenset()) -> None:
+        from . import rug  # 地毯模块依赖店铺配置，放到用时再导入
+
         self.program = program
         self.rows = [
             dict(r)
@@ -538,6 +567,9 @@ class _Picks:
                 "SELECT asset_id, seed_id, store_key, state, chosen_by, chosen_at, listed_at FROM store_listings"
             )
         ]
+        self.rugs = {
+            r["asset_id"] for r in ctx.db.q("SELECT asset_id FROM assets WHERE status = ?", (rug.RUG_STATUS,))
+        }
         self.first: dict[str, _Pick] = {}
         cancelled: dict[str, _Pick] = {}
         earliest: dict[str, dt.datetime] = {}
@@ -636,20 +668,22 @@ def _listings(ctx: Ctx, tally: _Tally, day: str, picks: _Picks) -> None:
         cohort = chosen or _local(ctx, r["listed_at"])
         if not cohort or cohort > day:
             continue
+        rug = r["asset_id"] in picks.rugs
         if cohort == day:
             tally.add(
                 "listed",
                 seed_id=r["seed_id"],
                 store_key=r["store_key"],
                 person=_person(r["chosen_by"], picks.program) if chosen else None,
+                rug=rug,
             )
         if cohort >= monday:
-            tally.add("week_listed", store_key=r["store_key"])
-        tally.add("total_listed", store_key=r["store_key"])
-    # 整体和人员按款：这一款最早定下来的那家店是哪天、谁勾的（再勾别的店不算又选中一次）
-    for pick in picks.first.values():
+            tally.add("week_listed", store_key=r["store_key"], rug=rug)
+        tally.add("total_listed", store_key=r["store_key"], rug=rug)
+    # 整体和人员按款：这一款最早定下来的那家店是哪天、谁勾的（再勾别的店不算又选中一次）；地毯款整体另记
+    for asset_id, pick in picks.first.items():
         if _local(ctx, pick.at) == day:
-            tally.add("picked", person=pick.person)
+            tally.add("picked", person=pick.person, rug=asset_id in picks.rugs)
     clients = crafted.clients(ctx)
     if not clients:
         return
@@ -757,13 +791,22 @@ def _pipeline(ctx: Ctx, tally: _Tally, errors: list[str], picks: _Picks) -> None
     if not temu.enabled(ctx):
         return
     try:
-        by_label = {s.label: s.key for s in stores.all_stores(ctx)}
+        configured = stores.all_stores(ctx)
         items = temu.alerts(ctx)
     except Exception as exc:  # noqa: BLE001 - 要人看的这一列算不出来不挡看板
         errors.append(f"上架要人看没算出来：{type(exc).__name__}: {exc}"[:200])
         return
+    # 要人看的那一条只带店铺的 label（「1店」）：毛毯、地毯两个品类的店都叫「1店」，按（款, label）对回这一款自己的店
+    # （一款只挂一个品类的店），对不上再按 label + 这一款的品类认
+    label_of = {s.key: s.label for s in configured}
+    by_pair = {(r["asset_id"], label_of.get(r["store_key"])): r["store_key"] for r in picks.rows}
+    by_label = {(s.label, s.category): s.key for s in configured}
     for item in items:
-        key = by_label.get(item.get("store"), item.get("store"))
+        label = item.get("store")
+        key = item.get("store_key") or by_pair.get((item["asset_id"], label))
+        if not key:
+            category = stores.CATEGORY_RUG if item["asset_id"] in picks.rugs else stores.CATEGORY_BLANKET
+            key = by_label.get((label, category), label)
         seed_id, person = owners.get((item["asset_id"], key), (None, None))
         tally.add("alerts", seed_id=seed_id, store_key=key, person=person)
 
@@ -1469,30 +1512,37 @@ def _card(key: str, x: int, y: int, h: int = 2) -> Block:
     )
 
 
+def _has_rug_stores(ctx: Ctx) -> bool:
+    from . import stores  # 上架模块依赖很多模块，放到用时再导入
+
+    return any(s.category == stores.CATEGORY_RUG for s in _store_specs(ctx))
+
+
 def _pick_cards(ctx: Ctx) -> list[Block]:
-    """第一排：每家店的选中（一家一张，6 张一行）+ 合计（款），合计占这一行剩下的宽度。"""
+    """第一排：每家店的选中（一家一张，6 张一行；地毯店叫「1店地毯选中」，两个品类的店 label 一样）+ 合计（款），合计占这一行
+    剩下的宽度。配了地毯店时合计分成毛毯、地毯两张（毛毯那张 2 格宽，地毯那张占剩下的）。"""
+    from . import stores  # 同上
+
     out = []
     for i, spec in enumerate(_store_specs(ctx)):
+        kind = stores.CATEGORY_LABELS[spec.category] if spec.category == stores.CATEGORY_RUG else ""
         out.append(
             Block(
                 f"pick_{spec.key}",
-                f"{spec.label}选中",
+                f"{spec.label}{kind}选中",
                 "statistics",
                 (2 * (i % 6), 1 + 2 * (i // 6), 2, 2),
                 _store_stat(spec.column, "picked"),
             )
         )
-    n = len(out)
-    x, y = 2 * (n % 6), 1 + 2 * (n // 6)
-    out.append(
-        Block(
-            "pick_total",
-            "今天选中（款，交去做套图）",
-            "statistics",
-            (x, y, 12 - x, 2),
-            _stat("picked"),
-        )
-    )
+    totals = [("pick_total", "今天选中（款，交去做套图）", "picked")]
+    if _has_rug_stores(ctx):
+        totals = [("pick_total", "今天毛毯选中（款）", "picked"), ("pick_rug_total", "今天地毯选中（款）", "rug_picked")]
+    for j, (key, name, metric) in enumerate(totals):
+        slot = len(out)
+        x, y = 2 * (slot % 6), 1 + 2 * (slot // 6)
+        width = 12 - x if j == len(totals) - 1 else 2
+        out.append(Block(key, name, "statistics", (x, y, width, 2), _stat(metric)))
     return out
 
 
@@ -1615,6 +1665,21 @@ def blocks(ctx: Ctx) -> list[Block]:
         )
     )
     y += 2
+    if _has_rug_stores(ctx):
+        row(
+            _card("rug_listed", 0, y),
+            Block(
+                "rug_note",
+                "地毯说明",
+                "text",
+                (2, y, 10, 2),
+                _text(
+                    "**地毯**　地毯候选表里选中的款扩成 2:3 画布后另建一款，按地毯店上架；整体的选中、自动化上架只算毛毯，"
+                    "地毯的在「今天地毯选中」「地毯自动化上架」和各地毯店那一行，人员里毛毯、地毯都算给勾的人"
+                ),
+            ),
+        )
+        y += 2
     row(
         Block(
             "stores",

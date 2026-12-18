@@ -28,6 +28,10 @@
 - 2026-11-02 这条流水线也上 1店 / 2店（本机 `temu.stores` 配 s1 / s2，货号 FLRP / JUHP，mooya 租户 ai_temu_deerflow）：
   这些款走 deerflow 客户端，照样进「已上架的款」，1店 / 2店的选项和视图回到这里（`local_columns`）；精作款仍按客户端分到
   「精作款」。listed_rows 以货号为主键，两边的货号前缀不能一样。
+- 2026-12-18 地毯（feature-plans/pod-rug）：地毯店（`temu.stores` 里 category: rug，列名「1店 地毯」）上的地毯款照样进这里，
+  店铺选项和视图照旧按店自动建。开着 rug.enabled 时多一列「品类」（程序列，`category_of`：按店铺——本机配的店看它的 category，
+  底账里别的客户端的店看 mooya 报的，认不出空着；精作款的表不加）。人在这里改地毯款的标题不跑本机的毛毯标题规则，原样交 mooya
+  复核（`_title_to_mooya`）。
 """
 
 from __future__ import annotations
@@ -52,6 +56,7 @@ from . import (
     lease,
     listing,
     mooya,
+    rug,
     store,
     stores,
     temu_assets,
@@ -59,6 +64,7 @@ from . import (
     trace,
     views,
 )
+from .config import ConfigError
 from .context import Ctx
 from .db import log_event
 from .stages.common import StageError
@@ -126,6 +132,9 @@ F_REVENUE = "累计销售额"
 F_DATA_ON = "数据更新日期"
 F_NOTE = "备注"
 F_TITLE_SYNC = "标题同步"
+# 品类（2026-12-18，feature-plans/pod-rug）：开着 rug.enabled 时加的程序列，毛毯 / 地毯（按店铺，category_of）
+F_KIND = "品类"
+KIND_HELP = "程序写（按店铺）：这一款是毛毯还是地毯；店铺认不出（别的客户端的店、mooya 没报品类）时空着。手改会在下次同步时改回来。"
 # 上架后监控（2026-11-07，mooya monitor.py 按妙手发布记录 / 订单算，底账 monitor 块）：程序列，排在最后
 F_PUBLISHED_AT = "上架时间"
 F_CATEGORY = "类目"
@@ -346,7 +355,7 @@ def enabled(ctx: Ctx) -> bool:
 
 
 def field_specs(ctx: Ctx) -> list[dict[str, Any]]:
-    """「已上架的款」的列（第一列货号是主键）。"""
+    """「已上架的款」的列（第一列货号是主键）；开着地毯时店铺后面多一列「品类」。"""
     program = _help(PROGRAM_HELP)
     human = _help(HUMAN_HELP)
     return [
@@ -360,6 +369,7 @@ def field_specs(ctx: Ctx) -> list[dict[str, Any]]:
             "property": {"options": [{"name": c} for c in store_columns(ctx)]},
             "description": program,
         },
+        *([kind_spec()] if rug.enabled(ctx) else []),
         {"field_name": F_TITLE, "type": 1, "description": _help(TITLE_HELP)},
         {"field_name": F_DATE, "type": 5, "property": {"date_formatter": "yyyy/MM/dd"}, "description": program},
         {"field_name": F_ASSET, "type": 1, "description": program},
@@ -403,6 +413,73 @@ def pattern_spec() -> dict[str, Any]:
 
 def sizes_spec() -> dict[str, Any]:
     return {"field_name": F_SIZES, "type": 15, "description": _help(SIZES_HELP)}
+
+
+def kind_spec() -> dict[str, Any]:
+    return {
+        "field_name": F_KIND,
+        "type": 3,
+        "property": {"options": [{"name": name} for name in stores.CATEGORY_LABELS.values()]},
+        "description": _help(KIND_HELP),
+    }
+
+
+# ---------------------------------------------------------------- 品类（毛毯 / 地毯）
+
+
+def _local_stores(ctx: Ctx) -> list[stores.Store]:
+    try:
+        return stores.all_stores(ctx)
+    except ConfigError:
+        return []
+
+
+def _mooya_category(spec: dict[str, Any]) -> str | None:
+    """mooya /temu/stores 报的一家店是哪个品类：category，没报看 titleRules（地毯店是 rug）。"""
+    for key in ("category", "titleRules"):
+        value = str(spec.get(key) or "").strip()
+        if value in stores.CATEGORIES:
+            return value
+    return None
+
+
+def category_of(ctx: Ctx, item: dict[str, Any]) -> str | None:
+    """这一条已上架的款（或领了号的 store_listings 那一行）是毛毯还是地毯（stores.CATEGORY_*）：按店铺——本机配的店（key 对上，
+    或快照里的店铺列名对上）看它的 category，底账里别的客户端的店看 mooya 报的；店铺认不出、素材是地毯款的也算地毯；
+    都认不出为 None。"""
+    local = _local_stores(ctx)
+    key = str(item.get("store_key") or "")
+    found = next((s for s in local if s.key == key), None)
+    if found is None:
+        column = str((item.get("snapshot") or {}).get("store") or "")
+        found = next((s for s in local if column and s.column == column), None)
+    if found is not None:
+        return found.category
+    spec = (mooya_stores(ctx).get(item.get("client") or "") or {}).get(key) or {}
+    named = _mooya_category(spec)
+    if named:
+        return named
+    if item.get("asset_id") and rug.is_rug_asset(ctx, item["asset_id"]):
+        return stores.CATEGORY_RUG
+    return None
+
+
+def code_category(ctx: Ctx, code: str) -> str | None:
+    """货号是毛毯还是地毯（category_of 的口径）：先看已上架的款那一行，不在底账的看领了这个号的店铺记录（store_listings）。"""
+    row = ctx.db.q1(f"SELECT * FROM {_table(ctx)} WHERE code = ?", (code,))
+    if row:
+        item = dict(row)
+        item["snapshot"] = loads(item.pop("snapshot_json", None), {}) or {}
+        return category_of(ctx, item)
+    listing = ctx.db.q1(
+        "SELECT asset_id, store_key FROM store_listings WHERE code = ? ORDER BY updated_at DESC", (code,)
+    )
+    return category_of(ctx, dict(listing)) if listing else None
+
+
+def is_rug_code(ctx: Ctx, code: str) -> bool:
+    """地毯货号（地毯店的、或挂在地毯素材上的）：毛毯规格图、定制都不做。"""
+    return code_category(ctx, code) == stores.CATEGORY_RUG
 
 
 # 版本 3 改了说明的老列（老表在 _ensure_fields 里改一次）
@@ -1142,7 +1219,11 @@ def program_cells(ctx: Ctx, item: dict[str, Any]) -> dict[str, Any]:
     }
     if pkg.get("url"):
         cells[F_PACKAGE] = {"link": pkg["url"], "text": f"{item['code']}_上架图包.zip"}
-    version = _table_version(ctx, item)
+    meta = _item_meta(ctx, item)
+    version = int(meta.get("fields_version") or 1)
+    if meta.get("kind_field"):
+        kind = category_of(ctx, item)
+        cells[F_KIND] = stores.CATEGORY_LABELS[kind] if kind else None
     if version >= TITLE_SYNC_VERSION:
         if source_mooya(ctx):
             cells[F_TITLE_SYNC] = ((item.get("ledger") or {}).get("titleSync") or {}).get("text")
@@ -1163,10 +1244,14 @@ def program_cells(ctx: Ctx, item: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in cells.items() if v not in (None, "")}
 
 
+def _item_meta(ctx: Ctx, item: dict[str, Any]) -> dict[str, Any]:
+    """这一条所在那张表的记录（_meta；还没定下放哪张表时是它会进的那张）。"""
+    return _meta(ctx, place(ctx, item, freeze=False)) or {}
+
+
 def _table_version(ctx: Ctx, item: dict[str, Any]) -> int:
     """这一条的表的列版本（新建的表建表时就是最新，旧表在同步时补列、补完记版本）。"""
-    bid = place(ctx, item, freeze=False)
-    return int((_meta(ctx, bid) or {}).get("fields_version") or 1)
+    return int(_item_meta(ctx, item).get("fields_version") or 1)
 
 
 def _stamp_ms(ts: Any) -> int | None:
@@ -1283,6 +1368,8 @@ def _ensure_table(
         "name": body["table"]["name"],
         "created_at": now_iso(),
         "fields_version": FIELDS_VERSION,
+        # 开着地毯时建表就带「品类」（field_specs）
+        "kind_field": rug.enabled(ctx),
     }
     _save_meta(ctx, meta)
     with ctx.db.tx() as conn:
@@ -1324,6 +1411,58 @@ def _ensure_fields(
             log_event(
                 conn, "table", "listed_table_fields_added",
                 {"table_id": meta["table_id"], "added": added, "retold": retold},
+            )
+    return meta
+
+
+def _kind_due(ctx: Ctx, meta: dict[str, Any], bid: str | None) -> bool:
+    """开着地毯、这张「已上架的款」（精作款的表不算）还没记下「品类」列（失败满上限的不再试）。"""
+    from . import crafted  # 精作款依赖本模块，用时再导入
+
+    return (
+        rug.enabled(ctx)
+        and bool(meta.get("table_id"))
+        and not meta.get("kind_field")
+        and not crafted.is_key(bid)
+        and int(meta.get("kind_attempts") or 0) < feishu_table.MAX_ATTEMPTS
+    )
+
+
+def _ensure_kind(
+    ctx: Ctx,
+    api: feishu.Client,
+    info: dict[str, Any],
+    meta: dict[str, Any],
+    bid: str | None,
+    errors: list[dict[str, str]],
+) -> dict[str, Any]:
+    """开着地毯时给这张「已上架的款」补「品类」列（从模板复制来、已经有的只记下），记 kind_field：之后这张表的行程序列带上
+    品类，哈希变了的成批重写。不升 FIELDS_VERSION（关着地毯的表不加这一列）。失败记次数（kind_attempts），满上限不再试。"""
+    if not _kind_due(ctx, meta, bid):
+        return meta
+    try:
+        names = {f.get("field_name") for f in views.list_fields(api, info, meta["table_id"])}
+        added = F_KIND not in names
+        if added:
+            api.call(
+                "POST",
+                f"/bitable/v1/apps/{info['app_token']}/tables/{meta['table_id']}/fields",
+                json=kind_spec(),
+            )
+    except _FAILURES as exc:
+        meta["kind_attempts"] = int(meta.get("kind_attempts") or 0) + 1
+        meta["kind_error"] = f"{type(exc).__name__}: {exc}"[:300]
+        _save_meta(ctx, meta, bid)
+        errors.append({"table": _label(bid), "error": meta["kind_error"]})
+        return meta
+    meta["kind_field"] = True
+    meta.pop("kind_error", None)
+    meta.pop("kind_attempts", None)
+    _save_meta(ctx, meta, bid)
+    if added:
+        with ctx.db.tx() as conn:
+            log_event(
+                conn, "table", "listed_table_fields_added", {"table_id": meta["table_id"], "added": [F_KIND]}
             )
     return meta
 
@@ -1521,6 +1660,7 @@ def has_work(ctx: Ctx) -> bool:
         or crafted.has_work(ctx)
         or bool(_patterns_due(ctx))
         or size_packs.links_due(ctx)
+        or (rug.enabled(ctx) and any(_kind_due(ctx, meta, bid) for bid, _info, meta in _places(ctx)))
     )
 
 
@@ -1540,6 +1680,10 @@ def sync_table(
     if not enabled(ctx) or not info:
         return {}
     prepared = crafted.prepare(ctx, api, errors)
+    # 开着地毯时已经建好的表先补「品类」列：补上后各行程序列带上品类，下面按哈希一起重写
+    if rug.enabled(ctx):
+        for bid, where, meta in _places(ctx):
+            _ensure_kind(ctx, api, where, meta, bid, errors)
     # 「下载图案」「规格图案」的链接先补 / 续签好，下面按程序列的哈希一起写
     patterns = refresh_patterns(ctx)
     size_links = size_packs.refresh_links(ctx)
@@ -1608,6 +1752,7 @@ def _sync_place(
     try:
         meta = _ensure_table(ctx, api, info, bid)
         meta = _ensure_fields(ctx, api, info, meta, bid)
+        meta = _ensure_kind(ctx, api, info, meta, bid, errors)
         _sync_options(ctx, api, info, meta, bid)
         _ensure_views(ctx, api, info, meta, bid)
     except _FAILURES as exc:
@@ -1918,6 +2063,9 @@ def _read_place(
                 metrics.append({**item, **values})
             want = program_cells(ctx, item)
             wants[record_id] = want
+            if F_KIND in want:
+                # 「品类」只在这张表有这一列、认得出品类时才核对（空着的不核对，免得人填了就每次都重写）
+                checked = (*checked, F_KIND)
             if any(not _same_cell(cells.get(name), want.get(name)) for name in checked):
                 conn.execute(
                     f"UPDATE {table} SET written_hash = NULL, updated_at = ? WHERE code = ?",
@@ -2022,8 +2170,12 @@ def _push_human(
 
 
 def _title_to_mooya(ctx: Ctx, item: dict[str, Any], title: str, *, by: str) -> dict[str, Any]:
-    """「已上架的款」改了上架标题（读 mooya 底账时）：交 mooya 复核并同步（没接 Temu 接口时记「要人去 Temu 改」）。
-    合规的、这一款是本机的（有 asset_id）也记进本机标题，「选中的款」跟着换；返回 {same | rejected | saved, state}。"""
+    """「已上架的款」改了上架标题（读 mooya 底账时）：交 mooya 复核并同步（没接 Temu 接口时记「要人去 Temu 改」），本机不先查
+    （地毯款按地毯规则，只有 mooya 会查；不合规时 mooya 回 409，原因写回）。合规的、这一款是本机的（有 asset_id）也记进本机
+    标题，「选中的款」跟着换：毛毯款照旧按本机规则存，地毯款原样存（title_sync.save_human_title）；
+    返回 {same | rejected | saved, state}。"""
+    from . import title_sync  # 标题同步依赖本模块，用时再导入
+
     text = (title or "").strip()
     if not text or text == (item.get("title") or "").strip():
         return {"same": True}
@@ -2040,9 +2192,10 @@ def _title_to_mooya(ctx: Ctx, item: dict[str, Any], title: str, *, by: str) -> d
         _mirror(ctx, item["client"], result["item"])
     if result.get("same"):
         return {"same": True}
-    if item.get("asset_id"):
+    asset_id = item.get("asset_id")
+    if asset_id:
         try:
-            temu_title.save_human(ctx, item["asset_id"], text, by=by, via="listed")
+            title_sync.save_human_title(ctx, asset_id, text, by=by, via="listed")
         except StageError:
             pass
     return {"saved": True, "state": result.get("state")}
@@ -2051,8 +2204,8 @@ def _title_to_mooya(ctx: Ctx, item: dict[str, Any], title: str, *, by: str) -> d
 def want_names() -> tuple[str, ...]:
     """程序会写的列名（主图、上架图包、下载图案这种附件 / 链接列除外）。"""
     return (
-        F_CODE, F_STORE, F_TITLE, F_DATE, F_ASSET, F_TASK, F_MAIN, F_ORDER, F_PRICES, F_DETAIL, F_STATUS, F_PRODUCT, F_URL,
-        *MONITOR_COLUMNS,
+        F_CODE, F_STORE, F_KIND, F_TITLE, F_DATE, F_ASSET, F_TASK, F_MAIN, F_ORDER, F_PRICES, F_DETAIL, F_STATUS, F_PRODUCT,
+        F_URL, *MONITOR_COLUMNS,
     )
 
 

@@ -71,6 +71,7 @@ from . import (
     packages,
     reasons,
     review,
+    rug,
     shelf,
     store,
     table_registry,
@@ -406,9 +407,12 @@ def table_info(ctx: Ctx, seed_id: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
-def table_name(seed_id: str, name: str | None, mark: str = "") -> str:
-    """候选表的表名：S01 森林三伙伴水彩 1020 候选；还没起名时 S01 候选；mark 是前面的选款状态（【选款完成】…）。"""
-    core = f"{seed_id} {name}{TABLE_SUFFIX}" if name else f"{seed_id}{TABLE_SUFFIX}"
+def table_name(
+    seed_id: str, name: str | None, mark: str = "", suffix: str = TABLE_SUFFIX
+) -> str:
+    """候选表的表名：S01 森林三伙伴水彩 1020 候选；还没起名时 S01 候选；mark 是前面的选款状态（【选款完成】…）。
+    suffix：有地毯表的任务两张表分别是「… 毛毯候选」「… 地毯候选」（rug_tables）。"""
+    core = f"{seed_id} {name}{suffix}" if name else f"{seed_id}{suffix}"
     return f"{mark}{core}"
 
 
@@ -432,13 +436,14 @@ def name_marks(ctx: Ctx) -> dict[str, str]:
             " WHERE r.subject_type = 'asset_selection' AND r.status = 'open' GROUP BY f.seed_id"
         )
     }
+    # 地毯素材（rug_tables）不算毛毯表选中的张数
     approved = {
         r[0]: r[1]
         for r in ctx.db.q(
             "SELECT f.seed_id, COUNT(DISTINCT a.asset_id) FROM assets a"
             " JOIN variants v ON v.variant_id = a.variant_id"
             " JOIN families f ON f.family_id = v.family_id AND f.family_version = v.family_version"
-            " WHERE a.human_decision = 'approved' GROUP BY f.seed_id"
+            f" WHERE a.human_decision = 'approved' AND {rug.NOT_RUG} GROUP BY f.seed_id"
         )
     }
     unfinished = {
@@ -462,8 +467,12 @@ def name_marks(ctx: Ctx) -> dict[str, str]:
 
 
 def _renames(ctx: Ctx) -> list[dict[str, str]]:
-    """有了名字（或选款状态变了）、候选表表名还没跟上的（改名失败满上限的不再试）：[{seed_id, table_id, name}]。"""
+    """有了名字（或选款状态变了）、候选表表名还没跟上的（改名失败满上限的不再试）：[{seed_id, table_id, name}]。
+    有地毯表的任务表名后缀是「毛毯候选」（rug_tables）。"""
+    from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+
     marks = name_marks(ctx)
+    with_rug = rug_tables.seeds_with_table(ctx)
     out = []
     for r in ctx.db.q(
         "SELECT n.seed_id, n.name, n.table_name, t.table_id FROM seed_names n"
@@ -471,7 +480,8 @@ def _renames(ctx: Ctx) -> list[dict[str, str]]:
         " ORDER BY n.seed_id",
         (feishu_table.MAX_ATTEMPTS,),
     ):
-        want = table_name(r["seed_id"], r["name"], marks.get(r["seed_id"], ""))
+        suffix = rug_tables.BLANKET_SUFFIX if r["seed_id"] in with_rug else TABLE_SUFFIX
+        want = table_name(r["seed_id"], r["name"], marks.get(r["seed_id"], ""), suffix)
         if r["table_name"] != want:
             out.append(
                 {"seed_id": r["seed_id"], "table_id": r["table_id"], "name": want}
@@ -576,8 +586,13 @@ def table_link(ctx: Ctx, seed_id: str) -> str | None:
     return info["url"]
 
 
-def seed_app(ctx: Ctx, info: dict[str, Any], seed_id: str | None) -> str:
-    """这个任务的候选表在哪本表格（传缩略图的 parent_node 要用它）；还没有候选表时用 info 的。"""
+def seed_app(
+    ctx: Ctx, info: dict[str, Any], seed_id: str | None, table_id: str | None = None
+) -> str:
+    """这个任务的候选表在哪本表格（传缩略图的 parent_node 要用它）；还没有候选表时用 info 的。给了 table_id 就按这张表
+    （地毯候选表可能在续本里，和毛毯表不在同一本）。"""
+    if table_id:
+        return table_registry.app_for(info, table_id)
     table = table_info(ctx, seed_id) if seed_id else None
     return table_registry.app_for(info, (table or {}).get("table_id"))
 
@@ -655,10 +670,14 @@ def table_fields(ctx: Ctx) -> list[dict[str, Any]]:
 
 
 def _layout_for(ctx: Ctx, table_id: str) -> views.Layout:
-    """这张候选表默认视图的列先后（有店铺列时店铺列在前、「2D 标签」紧跟店铺列、「选中」藏起来）。"""
-    return candidate_stores.layout(
+    """这张候选表默认视图的列先后（有店铺列时店铺列在前、「2D 标签」紧跟店铺列、「选中」藏起来）。有地毯表的任务的
+    毛毯表（rug_tables.mirrored）再带上「地毯已选」和「店铺键」，「N店已选」按店铺键筛。"""
+    from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+
+    layout = candidate_stores.layout(
         ctx, table_id, LAYOUT, check_field=CHECK_FIELD, beside=(label2d.FIELD,)
     )
+    return rug_tables.mirror_layout(ctx, table_id, layout)
 
 
 def _package_meta(ctx: Ctx) -> dict[str, Any]:
@@ -759,8 +778,8 @@ _LINK_SQL = (
 def has_work(ctx: Ctx) -> bool:
     """候选表要同步的：新进选款的图、聊天框里定了的行、该补或该续的链接、跟着任务名字（和选款状态）改表名、
     旧表补列 / 改列、补「套图交付包」列、交付包链接变了的批次、默认视图、归档后挪表、预留行、表顶的行、各行的「排序」、
-    还没建或没跟上当前版本的模板表。"""
-    from . import table_template  # 模板依赖本模块，放到用时再导入
+    还没建或没跟上当前版本的模板表；地毯候选表要建、要写的（rug_tables）。"""
+    from . import rug_tables, table_template  # 都依赖本模块，放到用时再导入
 
     if not feishu_table.enabled(ctx) or feishu_table.create_backoff(ctx):
         return False
@@ -773,6 +792,7 @@ def has_work(ctx: Ctx) -> bool:
         or _views_pending(ctx)
         or shelf.pending_moves(ctx)
         or candidate_stores.has_work(ctx)
+        or rug_tables.has_work(ctx)
     ):
         return True
     decided = ctx.db.scalar(
@@ -1205,6 +1225,11 @@ def _ensure_table(
         # 复制件的列、视图 id 和模板里的一样；默认视图已经按模板的店铺列摆过
         candidate_stores.mark_done(ctx, table_id, list(tpl.get("stores") or []))
         candidate_stores.layout_done(ctx, table_id)
+        if tpl.get("rug_mirror"):
+            # 模板带着「地毯已选」「店铺键」（地毯开着时升级的）：复制件也算升级过，公式里的表 id 下面一起改
+            from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+
+            rug_tables.mark_mirrored(ctx, table_id)
         if views_version >= 9:
             try:
                 repair_pick_field(ctx, api, info, table_id)
@@ -1259,9 +1284,12 @@ def _row_fields(
     state_key: str,
     *,
     package_column: bool = False,
+    table_id: str | None = None,
+    links: bool = True,
 ) -> tuple[dict[str, Any], str | None]:
     """新行的字段，以及链接到期时间（还没有链接时为 None）。勾选框不写：没勾，等人勾。
-    package_column：这张表有「套图交付包」列，所在批次的交付包打好了就写上链接。"""
+    package_column：这张表有「套图交付包」列，所在批次的交付包打好了就写上链接。table_id / links：地毯候选表
+    （rug_tables）的行，缩略图传到那张表所在的表格、不带下载链接。"""
     plan = loads(asset["plan_json"], {}) or {}
     summary = direction_summary(plan, asset["axis"])
     label = asset_label(asset["asset_id"], plan, asset["axis"])
@@ -1272,7 +1300,7 @@ def _row_fields(
             {
                 "file_token": feishu_table.upload_image(
                     api,
-                    seed_app(ctx, info, asset["seed_id"]),
+                    seed_app(ctx, info, asset["seed_id"], table_id),
                     f"{label}.jpg",
                     feishu_table.thumb_bytes(ctx, asset["thumb_path"], asset["path"]),
                 )
@@ -1290,8 +1318,12 @@ def _row_fields(
         fields[PACKAGE_FIELD] = packages.cell(
             ctx, packages.get(ctx, asset["seed_id"], asset["batch_id"])
         )
-    link = feishu_table.download_link(
-        ctx, asset["path"], feishu_table.download_name(label, asset["path"])
+    link = (
+        feishu_table.download_link(
+            ctx, asset["path"], feishu_table.download_name(label, asset["path"])
+        )
+        if links
+        else None
     )
     if link:
         fields.update(link["fields"])
@@ -2094,8 +2126,9 @@ def _sync_locked(
     """持有租约时做一遍同步：旧表补列 / 改列、补「套图交付包」列、默认视图 → 补新行（有预留行的原地补图）
     → 同步已定的状态 → 补 / 续链接 → 表名跟上任务名字和选款状态 → 预留行（建、没出成、删）
     → 表顶的按钮行、交付包行和套图行 → 候选行的交付包链接 → 各行的「排序」→ 归档 / 调出的任务挪表。
-    最前面先备好模板表（新表从它复制）。"""
-    from . import table_template  # 模板依赖本模块，放到用时再导入
+    最前面先备好模板表（新表从它复制）。补完新行后做地毯候选表（rug_tables.sync：建表、行、表顶、选款结果、镜像列、
+    挪表），要在改表名之前（有地毯表的任务毛毯表后缀是「毛毯候选」）。"""
+    from . import rug_tables, table_template  # 都依赖本模块，放到用时再导入
 
     template = table_template.ensure(ctx, api, info, errors)
     fields = _sync_fields(ctx, api, info, errors)
@@ -2104,6 +2137,7 @@ def _sync_locked(
     helped = _sync_help(ctx, api, info, errors)
     view_tables = _sync_views(ctx, api, info, errors)
     tables, added = _add_rows(ctx, api, info, errors)
+    rug_out = rug_tables.sync(ctx, api, info, errors)
     out = {
         "fields": fields,
         "package_columns": package_columns,
@@ -2139,6 +2173,8 @@ def _sync_locked(
     moved = _sync_shelf(ctx, api, info, errors)
     if moved:
         out["moved"] = moved
+    if rug_out:
+        out["rug"] = rug_out
     return out
 
 
@@ -2515,11 +2551,16 @@ def _original_thumb(
     return [{"file_token": token}]
 
 
+# 地毯候选表表顶的两行（rug_tables）也记在 candidate_actions：毛毯表的表顶、排序、巡检回读都不碰它们
+_NOT_RUG_KINDS = " AND kind NOT LIKE 'rug%'"
+
+
 def _actions(ctx: Ctx, seed_id: str) -> dict[tuple[str, str], dict[str, Any]]:
     return {
         (r["kind"], r["batch_id"]): dict(r)
         for r in ctx.db.q(
-            "SELECT * FROM candidate_actions WHERE seed_id = ?", (seed_id,)
+            "SELECT * FROM candidate_actions WHERE seed_id = ?" + _NOT_RUG_KINDS,
+            (seed_id,),
         )
     }
 
@@ -2658,6 +2699,9 @@ def _scene_targets(ctx: Ctx) -> dict[str, list[dict[str, Any]]]:
     if not scenes.enabled(ctx):
         return {}
     approved = scenes.approved_assets(ctx)
+    # 地毯素材的套图不列在毛毯表顶（看「选中的款」）
+    rugs = rug.rug_assets(ctx, [a["asset_id"] for a in approved])
+    approved = [a for a in approved if a["asset_id"] not in rugs]
     sets = scenes.latest_sets(ctx, [a["asset_id"] for a in approved])
     ids = sorted({row["set_id"] for row in sets.values()})
     counts: dict[str, int] = {}
@@ -3259,7 +3303,7 @@ def _layout(ctx: Ctx, plan: dict[str, Any]) -> dict[str, dict[str, int]]:
     if control_enabled(ctx):
         for r in ctx.db.q(
             "SELECT seed_id, kind, batch_id, record_id FROM candidate_actions"
-            " WHERE record_id IS NOT NULL"
+            " WHERE record_id IS NOT NULL" + _NOT_RUG_KINDS
         ):
             if r["seed_id"] in out:
                 out[r["seed_id"]][r["record_id"]] = order_action(
@@ -3566,6 +3610,13 @@ def control_event(
         return result
     if not info or file_token != table_registry.app_for(info, table_id):
         return {"ignored": "不是选款表"}
+    from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+
+    if rug_tables.is_table(ctx, table_id):
+        # 地毯候选表：勾地毯店、「▶ 选款完成」都交给 rug_tables，毛毯这边不碰
+        return rug_tables.control_event(
+            ctx, info=info, table_id=table_id, record_ids=record_ids, by=by, program=program_event
+        )
     # 已经选中的款在原图行 / 「套图」行勾店铺列：当场记店铺、领货号、准备上架（不看按钮行开关）
     ticks = candidate_stores.tick_targets(ctx, table_id, record_ids)
     stores_out: dict[str, Any] | None = None
@@ -3628,10 +3679,13 @@ def kick_controls(ctx: Ctx) -> dict[str, Any] | None:
     info = feishu_table.base(ctx)
     if not info:
         return None
+    from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+
+    # 地毯表的「▶ 选款完成」也在这个进程里回读（两张表的原图案行都不是按钮）
     controls = control_enabled(ctx) and bool(
         ctx.db.scalar(
-            "SELECT COUNT(*) FROM candidate_actions WHERE record_id IS NOT NULL AND kind <> ?",
-            (KIND_ORIGINAL,),
+            "SELECT COUNT(*) FROM candidate_actions WHERE record_id IS NOT NULL AND kind NOT IN (?, ?)",
+            (KIND_ORIGINAL, rug_tables.KIND_ORIGINAL),
         )
         or ctx.db.scalar(
             "SELECT COUNT(*) FROM candidate_controls WHERE record_id IS NOT NULL"
@@ -3659,7 +3713,10 @@ def kick_controls(ctx: Ctx) -> dict[str, Any] | None:
 
 
 def poll_controls(ctx: Ctx) -> dict[str, Any]:
-    """巡检兜底：回读各张表的按钮行和交付包行，勾着的（事件没送到、网关重启时漏掉的）照样按种类处理。"""
+    """巡检兜底：回读各张表的按钮行和交付包行，勾着的（事件没送到、网关重启时漏掉的）照样按种类处理。地毯候选表的
+    「▶ 选款完成」交给 rug_tables.poll_controls（结果在 rug 里）。"""
+    from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+
     if not control_enabled(ctx):
         return {}
     info = feishu_table.base(ctx)
@@ -3667,11 +3724,13 @@ def poll_controls(ctx: Ctx) -> dict[str, Any]:
     by_table: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in ctx.db.q(
         "SELECT * FROM candidate_actions WHERE record_id IS NOT NULL AND kind <> ?"
-        " ORDER BY seed_id, kind, batch_id",
+        + _NOT_RUG_KINDS
+        + " ORDER BY seed_id, kind, batch_id",
         (KIND_ORIGINAL,),
     ):
         by_table[r["table_id"]].append(dict(r))
-    if not info or not by_table:
+    rug_controls = rug_tables.controls(ctx)
+    if not info or not (by_table or rug_controls):
         return {}
     out: dict[str, Any] = {
         "checked": 0,
@@ -3721,6 +3780,8 @@ def poll_controls(ctx: Ctx) -> dict[str, Any]:
                     for key in ("started", "busy", "refused", "downloaded"):
                         if result.get(key):
                             out[key].append(result[key])
+            if rug_controls:
+                out["rug"] = rug_tables.poll_controls(ctx, api, info, rug_controls)
     except _FAILURES as exc:
         out["errors"].append({"error": f"{type(exc).__name__}: {exc}"[:300]})
     return out
@@ -3876,6 +3937,9 @@ def sync(ctx: Ctx, *, retry: bool = False) -> dict[str, Any]:
             _save_views_meta(ctx, views_meta)
         shelf.reset_folder_attempts(ctx)
         table_template.reset_attempts(ctx)
+        from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+
+        rug_tables.reset_attempts(ctx)
     if not has_work(ctx):
         return {
             "fields": 0,
@@ -4065,8 +4129,10 @@ def accept(
                 )
             # 这张表里判了不要的图（含之前定的）有原因的记下来，选完以后才补填的这次也读到
             reason_counts = reasons.save(ctx, seed_id, reason_cells)
-            # 犹豫期里的店铺勾这次已经定了：到点不再处理
-            candidate_stores.forget_pending(ctx, approved + rejected)
+            # 犹豫期里的店铺勾这次已经定了：到点不再处理（只删这张表的，地毯表的犹豫期勾不动）
+            candidate_stores.forget_pending(
+                ctx, approved + rejected, table_id=table["table_id"]
+            )
             # 选中的款「2D 标签」勾没勾：接着入队出套图时按它选预设（已经在出 / 出完套图的款不改）
             label_out = label2d.remember(
                 ctx, label2d.for_records(ctx, seed_id, labels), by=by, source="accept"
@@ -4356,15 +4422,22 @@ def delete_rows(
                     tuple(chunk),
                 )
             ]
+    from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+
     tables = [t for t in (table_info(ctx, s) for s in seeds) if t]
-    if not rows and not tables:
+    rugs = rug_tables.rows_to_delete(ctx, ids, seeds)
+    if not rows and not tables and not rugs:
         return {"deleted": 0, "tables": 0, "errors": []}
     if not lease.take(ctx, feishu_table.LEASE_KEY, feishu_table.LEASE_SECONDS):
         raise StageError("候选表正在同步：等一两分钟再删")
     errors: list[dict[str, str]] = []
     deleted = dropped = 0
     whole = {t["seed_id"] for t in tables}
+    rug_out: dict[str, Any] = {}
     try:
+        # 地毯候选表里这些图的行、整个任务删掉时连地毯表（rug_tables）
+        if rugs:
+            rug_out = rug_tables.delete_rows(ctx, rugs, errors)
         info = feishu_table.base(ctx)
         if info:
             with feishu.Client(ctx) as api:
@@ -4440,7 +4513,10 @@ def delete_rows(
         _forget_orders(ctx, [r["record_id"] for r in rows if r["record_id"]])
     finally:
         lease.drop(ctx, feishu_table.LEASE_KEY)
-    return {"deleted": deleted, "tables": dropped, "errors": errors}
+    out = {"deleted": deleted, "tables": dropped, "errors": errors}
+    if rug_out:
+        out["rug"] = rug_out
+    return out
 
 
 def status(ctx: Ctx) -> dict[str, Any]:
@@ -4517,9 +4593,12 @@ def status(ctx: Ctx) -> dict[str, Any]:
         " ORDER BY asset_id LIMIT 10",
         (feishu_table.MAX_ATTEMPTS,),
     )
+    from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+
     meta = _fields_meta(ctx)
     plan = _top_plan(ctx)
     return {
+        "rug": rug_tables.status(ctx),
         "views_pending": len(_views_pending(ctx)),
         "views_error": _views_meta(ctx).get("error"),
         "moves_pending": len(shelf.pending_moves(ctx)),

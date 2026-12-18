@@ -1967,6 +1967,53 @@ class FakeProvider:
             return httpx.Response(200, json={"state": "waiting_temu", "item": item})
         return httpx.Response(404, json={"error": f"没有 {path}"})
 
+    # 假 mooya 扩图（/outpaint，POD 地毯 2026-12-18）：回一张 2:3 的 PNG + X-Outpaint 读数，同一张图回同一张画布（像 mooya 的缓存）。
+    # 每次请求的 {meta, client, size, sha256} 记在 mooya_outpaint_requests；HTTP 失败用 mooya_fail["outpaint"] = 状态码，
+    # 等不到（ReadTimeout）用 mooya_outpaint_timeout = True；mooya_outpaint_size 是回图的尺寸（线上 2336x3504，这里缩小）；
+    # 传上来的图已经是 2:3 时和 mooya 一样回 400
+    mooya_outpaint_timeout = False
+    mooya_outpaint_size = (200, 300)
+
+    @property
+    def mooya_outpaint_requests(self) -> list[dict[str, Any]]:
+        return self.__dict__.setdefault("_outpaint_requests", [])
+
+    def _mooya_outpaint(self, request: httpx.Request, client_name: str) -> httpx.Response:
+        """假 mooya 扩图。调用方已持有 self.lock。"""
+        meta = json.loads(multipart_part(request, "meta"))
+        data = multipart_part(request, "image")
+        img = Image.open(io.BytesIO(data))
+        digest = hashlib.sha256(data).hexdigest()
+        self.mooya_outpaint_requests.append({"meta": meta, "client": client_name, "size": img.size, "sha256": digest})
+        if self.mooya_outpaint_timeout:
+            raise httpx.ReadTimeout("timed out", request=request)
+        failure = self.mooya_fail.get("outpaint")
+        if isinstance(failure, tuple):
+            # (状态码, 原文)：网关层的错（mooya 没起来时 nginx 回的 HTML），不是端点自己的 JSON
+            return httpx.Response(failure[0], text=failure[1])
+        if failure:
+            return httpx.Response(failure, json={"error": "扩图没成：fake"})
+        if abs(img.size[0] / img.size[1] - 2 / 3) < 0.01:
+            return httpx.Response(400, json={"error": "图已经是 2:3，不用扩"})
+        width, height = self.mooya_outpaint_size
+        canvas = make_png(int(digest[:8], 16), size=(width, height))
+        fit = meta.get("placement") == "fit"
+        head = {
+            "historyId": 900 + len(self.mooya_outpaint_requests),
+            "sourcePx": list(img.size),
+            "boardPx": [width, height],
+            "aspect": meta.get("aspect"),
+            "rules": meta.get("rules"),
+            "placement": {"mode": "fit" if fit else "scale", "scale": 1.0 if fit else meta.get("placement"), "box": [0, 0, width, height]},
+            "outpaint": {"model": "gpt-image-2.5-sunburst", "modelRoute": "fake", "px": [width, height], "elapsedSec": 1.0, "cached": False},
+            "sha256": hashlib.sha256(canvas).hexdigest(),
+        }
+        return httpx.Response(
+            200,
+            content=canvas,
+            headers={"Content-Type": "image/png", "X-Outpaint": json.dumps(head, ensure_ascii=True)},
+        )
+
     def _mooya(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path.removeprefix("/api/service/v1")
         method = request.method
@@ -1980,6 +2027,8 @@ class FakeProvider:
             if token not in tokens:
                 return httpx.Response(401, json={"error": "服务令牌无效"})
             client_name, tenant = tokens[token]
+            if method == "POST" and path == "/outpaint":
+                return self._mooya_outpaint(request, client_name)
             if path == "/health":
                 return httpx.Response(
                     200,
@@ -2539,6 +2588,12 @@ class FakeProvider:
             if not isinstance(cond, list) or len(cond) < 2 or cond[0] not in types:
                 return invalid
             op, value = cond[1], cond[2] if len(cond) > 2 else None
+            # 地毯分表（2026-12-18 飞书探针）：文本 / 公式列「包含」写 contains（值是文字），读回来是 intersects
+            if op == "contains":
+                if types[cond[0]] not in (1, 20) or not isinstance(value, str):
+                    return invalid
+                cond[1] = "intersects"
+                continue
             if op not in ("==", "!=", "non_empty", "empty"):
                 return invalid
             kind = types[cond[0]]
@@ -2560,8 +2615,9 @@ class FakeProvider:
             i = int(index)
             return values.get(fields[i]["field_name"]) if i < len(fields) else None
 
+        # 地毯分表的「店铺键」（2026-12-18）还用到 CONCATENATE / NOT / ISBLANK
         tokens = re.findall(
-            r'bitable::\$table\[\w+\]\.\$field\[fld\d+\]|"[^"]*"|TRUE\(\)|TRUE|IF|OR|AND|[(),=]',
+            r'bitable::\$table\[\w+\]\.\$field\[fld\d+\]|"[^"]*"|CONCATENATE|ISBLANK|NOT|TRUE\(\)|TRUE|IF|OR|AND|[(),=]',
             expression,
         )
         pos = 0
@@ -2573,7 +2629,7 @@ class FakeProvider:
 
         def primary() -> Any:
             tok = take()
-            if tok in ("IF", "OR", "AND"):
+            if tok in ("IF", "OR", "AND", "CONCATENATE", "NOT", "ISBLANK"):
                 assert take() == "("
                 args = [expr()]
                 while tokens[pos] == ",":
@@ -2582,6 +2638,12 @@ class FakeProvider:
                 assert take() == ")"
                 if tok == "IF":
                     return args[1] if args[0] else args[2]
+                if tok == "CONCATENATE":
+                    return "".join("" if a in (None, False, True) else str(a) for a in args)
+                if tok == "NOT":
+                    return not args[0]
+                if tok == "ISBLANK":
+                    return args[0] in (None, "", [])
                 return any(args) if tok == "OR" else all(args)
             if tok in ("TRUE", "TRUE()"):
                 return True
@@ -2647,6 +2709,8 @@ class FakeProvider:
                 return value not in (None, "", [], False)
             if cond[1] == "empty":
                 return value in (None, "", [], False)
+            if cond[1] in ("contains", "intersects"):
+                return isinstance(value, str) and str(want) in value
             hit = value in want if isinstance(want, list) else (value is True if want is True else value == want)
             return hit if cond[1] == "==" else not hit
 

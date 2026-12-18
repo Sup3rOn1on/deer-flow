@@ -24,6 +24,7 @@ from . import (
     packages,
     report,
     review,
+    rug_tables,
     scenes,
     shelf,
     store,
@@ -54,7 +55,6 @@ from .stages.plan import (
     SMALL_KEEP,
     STATE_LABELS,
     asset_label,
-    asset_label_of,
     brief_line,
     counts_text,
     direction_summary,
@@ -86,6 +86,8 @@ ACTION_DOWNLOADED = "pod_downloaded"
 ACTION_SHELF = "pod_shelf"  # 历史任务卡（已归档的任务，可以搜）
 ACTION_ARCHIVE = "pod_archive"  # 任务列表上的「归档」：从任务列表收起（有待选时不给按钮，要在 POD 对话里强制归档）
 ACTION_RESTORE = "pod_restore"  # 历史任务卡 / 归档卡片上的「调出」：回到任务列表
+# 任务列表 / 任务明细上没有地毯候选表的任务给「加地毯表」（rug_tables.add_table，渠道回调 podctl table rug-add）
+ACTION_RUG_ADD = "pod_rug_add"
 BACK_TASKS = "tasks"  # 策划按钮带 back=tasks：提交后回到任务列表
 BACK_SHELF = "shelf"  # 调出按钮带 back=shelf：调出后回到历史任务卡
 SHELF_QUERY_FIELD = "shelf_q"  # 历史任务卡的搜索框（名字 / 编号 / 日期）
@@ -390,6 +392,7 @@ def dashboard(ctx: Ctx, viewer: str | None = None) -> dict[str, Any]:
     else:
         lines.append(f"**今日调用**：{b['calls_today']} 次（不计费）")
     level = "alert" if snap["alerts"] else ("paused" if snap["paused"] else "normal")
+    link = table_links.selection(ctx, viewer)
     return {
         "title": "POD 毛毯工作台",
         "level": level,
@@ -402,8 +405,10 @@ def dashboard(ctx: Ctx, viewer: str | None = None) -> dict[str, Any]:
         "worker_alive": bool(worker and worker.get("alive")),
         "trial_active": trial["active"],
         "schedule_enabled": bool(ctx.setting("schedule.enabled", True)),
-        # 固定按钮里的「选款表」：看卡的人这周最近一次上传那天的候选表，没有就今天的仪表盘
-        "table_url": table_links.selection_url(ctx, viewer),
+        # 固定按钮里的「选款表」：看卡的人这周最近一次上传那天的候选表，没有就今天的仪表盘；那个任务有地毯候选表时
+        # 另给一条 rug_table_url（渠道画成「毛毯选款表」「地毯选款表」两个按钮）
+        "table_url": link["url"],
+        **({"rug_table_url": link["rug_url"]} if link.get("rug_url") else {}),
         **_guidance(ctx, snap, review_types),
     }
 
@@ -1399,18 +1404,51 @@ def _package_parts(
     return line, links, _downloaded_actions(task, shown, back=back)
 
 
+def _table_links(ctx: Ctx, seed_id: str) -> list[dict[str, str]]:
+    """任务的候选表链接：「候选表」；有地毯候选表时是「毛毯候选表」「地毯候选表」两条。"""
+    url = candidates.table_link(ctx, seed_id)
+    rug_url = rug_tables.table_link(ctx, seed_id)
+    if not rug_url:
+        return [{"label": "候选表", "url": url}] if url else []
+    blanket = [{"label": "毛毯候选表", "url": url}] if url else []
+    return [*blanket, {"label": "地毯候选表", "url": rug_url}]
+
+
+def _rug_line(task: dict[str, Any]) -> str | None:
+    """任务列表里地毯那一行：「地毯：待选 3 · 选中 2 · 扩图中 1」（要了地毯表、还没建好时写建表中）；没要地毯表为 None。"""
+    view = task.get("rug")
+    if not view:
+        return None
+    if not view.get("table") and view.get("error"):
+        return f"地毯：地毯候选表还没建成（{_clip(view['error'], 60)}）"
+    if not view.get("table"):
+        return "地毯：地毯候选表建表中（毛毯候选表建好后跟着建）"
+    parts = [
+        f"{label} {view[key]}"
+        for key, label in (("pending", "待选"), ("approved", "选中"), ("canvas_active", "扩图中"))
+        if view.get(key)
+    ]
+    return "地毯：" + (" · ".join(parts) if parts else "还没有图")
+
+
+def _rug_actions(ctx: Ctx, task: dict[str, Any], **params: Any) -> list[dict[str, Any]]:
+    """没有地毯候选表的任务给「加地毯表」（地毯开着、毛毯表在周表格里时）。"""
+    if not rug_tables.can_add(ctx, task["seed_id"]):
+        return []
+    return [_action(ACTION_RUG_ADD, "加地毯表", "default", seed=task["seed_id"], **params)]
+
+
 def _candidate_links(
     ctx: Ctx, task: dict[str, Any]
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
-    """任务的候选表：(链接按钮「候选表」, 选款按钮)；没开表格或还没建表时都没有。
-    有待选时给「选款完成（待选 n）」（2026-10-30 起随时能点，「选中的先出套图」不再给）。"""
+    """任务的候选表：(链接按钮「候选表」, 选款按钮)；没开表格或还没建表时都没有。有地毯候选表时链接是「毛毯候选表」
+    「地毯候选表」两条。有待选时给「选款完成（待选 n）」（2026-10-30 起随时能点，「选中的先出套图」不再给）。"""
     if not feishu_table.enabled(ctx):
         return [], []
     info = candidates.table_info(ctx, task["seed_id"])
     if not info:
         return [], []
-    url = candidates.table_link(ctx, task["seed_id"])
-    links = [{"label": "候选表", "url": url}] if url else []
+    links = _table_links(ctx, task["seed_id"])
     counts = task["counts"] or {}
     pending = counts.get("pending_selection")
     if not pending:
@@ -1480,6 +1518,9 @@ def tasks_view(
             body.append(
                 f"{counts['batches']} 批 · {counts['directions']} 个方向 · 出图 {counts['images']} 张"
             )
+        rug_line = _rug_line(task)
+        if rug_line:
+            body.append(rug_line)
         form = note = None
         if task["status"] in ("done", "idle") and task["can_plan"]:
             done = task["status"] == "done"
@@ -1504,7 +1545,7 @@ def tasks_view(
                 "images": [{"path": thumb, "label": _seed_label(ctx, task["seed_id"])}]
                 if thumb
                 else [],
-                "actions": accept + downloaded + _task_actions(task),
+                "actions": accept + downloaded + _task_actions(task) + _rug_actions(ctx, task),
                 "links": package_links + links,
                 "form": form,
                 "note": note,
@@ -1614,14 +1655,7 @@ def shelf_view(
         elif task["can_plan"] is False and task["plan_reason"]:
             note = task["plan_reason"]
         thumb = _seed_thumb(ctx, task["seed_id"])
-        links = []
-        url = (
-            candidates.table_link(ctx, task["seed_id"])
-            if feishu_table.enabled(ctx)
-            else None
-        )
-        if url:
-            links.append({"label": "候选表", "url": url})
+        links = _table_links(ctx, task["seed_id"]) if feishu_table.enabled(ctx) else []
         actions = [_restore_action(task, back=BACK_SHELF), *downloaded]
         if task["family_id"]:
             actions.append(
@@ -1850,8 +1884,13 @@ def history_view(
     if task["now"]:
         lines.append("现在：" + "；".join(task["now"]))
     lines.append(f"{_overview_counts(view)}；选中的款 {view['approved_images']} 张")
-    actions = _task_actions(task, detail=False) + _downloaded_actions(
-        task, task.get("packages") or []
+    rug_line = _rug_line(task)
+    if rug_line:
+        lines.append(rug_line)
+    actions = (
+        _task_actions(task, detail=False)
+        + _downloaded_actions(task, task.get("packages") or [])
+        + _rug_actions(ctx, task, family=family_id)
     )
     if task.get("archived"):
         lines.insert(1, _shelf_line(ctx, task))
@@ -2184,6 +2223,7 @@ def gallery(
                 "images": [{"path": thumb, "label": label}] if thumb else [],
             }
         )
+    link = table_links.selection(ctx, viewer)
     return {
         "title": "POD 已选款",
         "total": total,
@@ -2191,8 +2231,9 @@ def gallery(
         "limit": limit,
         "batch_id": batch_id,
         "items": items,
-        # 「打开选款表」链接按钮：同工作台的「选款表」
-        "table_url": table_links.selection_url(ctx, viewer),
+        # 「打开选款表」链接按钮：同工作台的「选款表」（那个任务有地毯候选表时另给 rug_table_url）
+        "table_url": link["url"],
+        **({"rug_table_url": link["rug_url"]} if link.get("rug_url") else {}),
     }
 
 
@@ -2200,7 +2241,7 @@ def originals(ctx: Ctx, asset_ids: list[str]) -> dict[str, Any]:
     """已选中素材的原图绝对路径（渠道据此上传发文件）；没选中的不给。"""
     files, refused = [], []
     for asset_id in dict.fromkeys(asset_ids):
-        label = asset_label_of(ctx, asset_id)
+        label = labels.asset(ctx, asset_id)
         row = ctx.db.q1(
             "SELECT asset_id, path, bytes, human_decision FROM assets WHERE asset_id = ?",
             (asset_id,),

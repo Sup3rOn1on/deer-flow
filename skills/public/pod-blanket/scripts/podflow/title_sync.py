@@ -10,6 +10,9 @@
 - 「选中的款」的「标题同步」、「已上架的款」的「标题同步」都读 `cell_text`。
 - 上架交给 mooya 时（2026-10-30，temu.engine: mooya）目标多两种：mooya（转 mooya 上架单的 title 动作，在箱的由 mooya
   存回采集箱）、listed（mooya 底账的改标题，接 Temu 接口在 mooya），见 mooya_listing.plan_title / process_titles。
+- 地毯素材（rug.py，2026-12-18）的标题按地毯规则（mooya 那边）写：人改的不跑本机毛毯规则（首 5 词 Flannel Blanket、
+  280GSM…），原样存下交 mooya 复核（`save_human_title`）；mooya 退回（409）时原因记在这一（款, 店）的 last_error
+  （mooya_listing.process_titles），「标题同步」里看得到。
 """
 
 from __future__ import annotations
@@ -17,7 +20,7 @@ from __future__ import annotations
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import stores, temu_title, trace
+from . import rug, stores, temu_title, trace
 from .context import Ctx
 from .stages.common import StageError
 from .util import now_iso, parse_iso
@@ -151,6 +154,27 @@ def _plan(ctx: Ctx, row: dict[str, Any]) -> tuple[str, str | None]:
     return STATE_DONE, None
 
 
+def save_human_title(
+    ctx: Ctx,
+    asset_id: str,
+    title: str,
+    *,
+    by: str,
+    via: str,
+    limit: int | None = None,
+    custom: bool | None = None,
+) -> dict[str, Any]:
+    """人改的标题存进本机：毛毯的款按本机规则复核（temu_title.save_human，不合规抛 StageError）；地毯素材不跑本机毛毯规则，
+    原样存下（source human，记一个版本），由 mooya 按地毯规则复核。返回存下的那一行。"""
+    if not rug.is_rug_asset(ctx, asset_id):
+        return temu_title.save_human(ctx, asset_id, title, by=by, limit=limit, via=via, custom=custom)
+    meta = dict((temu_title.get(ctx, asset_id) or {}).get("meta") or {})
+    meta["edited_by"] = by
+    if custom is not None:
+        meta.update(is_custom=custom, custom_set_by=by)
+    return temu_title._save(ctx, asset_id, (title or "").strip(), source=temu_title.SOURCE_HUMAN, meta=meta, by=by, via=via)
+
+
 def handle_edit(
     ctx: Ctx,
     asset_id: str,
@@ -161,7 +185,7 @@ def handle_edit(
     custom: bool | None = None,
 ) -> dict[str, Any]:
     """人在表里改了这一款的上架标题：和库里的一样就不管；合规的存下、每家店按环节排上同步；不合规的每家店记 invalid。
-    custom：顺带改定制款判定（对话里 `temu title --set … --custom`）。"""
+    地毯素材不跑本机毛毯规则（save_human_title），交给 mooya 复核。custom：顺带改定制款判定（对话里 `temu title --set … --custom`）。"""
     from . import temu  # 上架模块依赖本模块，用时再导入
 
     text = (title or "").strip()
@@ -170,7 +194,7 @@ def handle_edit(
         return {"same": True}
     items = stores.rows(ctx, asset_ids=[asset_id])
     try:
-        temu_title.save_human(
+        save_human_title(
             ctx,
             asset_id,
             text,

@@ -24,6 +24,8 @@
   mooya 放进 5:6 画板保守扩图、×2 超分，按四个成品尺寸（四边 bleed_cm、1 英寸 = 2.5 cm）居中只裁，回四张 JPG 的 ZIP；
   这里逐张核对（文件名、尺寸、比例、出血像素和 bleed.pixels 一致）后原样存。不再拉伸、不再镜像出血。失败照旧隔 3 分钟
   重试，最后一次按拉伸 + 镜像出血兜底；重试同一张图 mooya 走缓存不再付费。人工 --method 照旧走拉伸 / 裁切几何。
+- 地毯货号（2026-12-18，feature-plans/pod-rug；地毯店的、或挂在地毯素材上的，listed_table.is_rug_code）：上面这几档都是毛毯
+  的规格，不出。进队、手动要、对账碰到时记一次 skipped（原因 RUG_REASON），不进队、不判定、不出图，新动销卡片写这句话。
 """
 
 from __future__ import annotations
@@ -51,6 +53,7 @@ from . import (
     oss,
     pattern_jpg,
     store,
+    stores,
 )
 from .context import Ctx
 from .stages.common import StageError, vision_image
@@ -109,9 +112,12 @@ FIT_UPLOAD_QUALITY = 92
 FIT_RATIO_TOLERANCE = 0.005
 FIT_MODES = ("keep", "stretch", "judge")
 FIT_PAIRS = ("top_bottom", "left_right")
+# 地毯货号不出毛毯规格图：记成 skipped（终态，不重排）
+SKIPPED = "skipped"
+RUG_REASON = "地毯规格图暂不支持"
 # 还在做的（新动销卡片等它）/ 做完了的
 PENDING_STATES = ("queued", "building", "error")
-FINAL_STATES = ("ok", "none", "gave_up")
+FINAL_STATES = ("ok", "none", "gave_up", SKIPPED)
 # 新动销进队时要重做的：之前手动要过、当时没做成（比如还没进底账）或没有图案（图案可能后来有了）
 RETRY_STATES = ("gave_up", "none")
 DEFAULT_WAIT_MINUTES = 20
@@ -765,12 +771,17 @@ def enqueue(
 ) -> list[str]:
     """进队（新动销、人手动重出、对账）：没有这一行的建成 queued；已有的不动，force 时重置成 queued（重新判定、重新出），
     retry_failed 时只重置 RETRY_STATES 里的（做好的、还在做的不动）。keep_decision：重置时留着上次的判定（出包失败的
-    重排，不再问大模型）。返回这一次进队的货号。没开 temu.listed.sizes 时什么也不做。"""
+    重排，不再问大模型）。地毯货号不进队，记成 skipped（_skip）。返回这一次进队的货号。没开 temu.listed.sizes 时什么也不做。"""
+    from . import listed_table  # 已上架的款依赖本模块，用时再导入
+
     if not enabled(ctx):
         return []
     now = now_iso()
     added = []
     for code in dict.fromkeys(c for c in codes if c):
+        if listed_table.is_rug_code(ctx, code):
+            _skip(ctx, code)
+            continue
         row = ctx.db.q1("SELECT state FROM size_packs WHERE code = ?", (code,))
         with ctx.db.tx() as conn:
             if row is None:
@@ -794,6 +805,32 @@ def enqueue(
                 continue
         added.append(code)
     return added
+
+
+def refusal(ctx: Ctx, code: str) -> str | None:
+    """对话框里要规格图时先问一句：地毯货号回「DTA0001 是地毯款：地毯规格图暂不支持」，别的为 None。"""
+    from . import listed_table  # 已上架的款依赖本模块，用时再导入
+
+    return f"{code} 是地毯款：{RUG_REASON}" if listed_table.is_rug_code(ctx, code) else None
+
+
+def _skip(ctx: Ctx, code: str) -> dict[str, Any]:
+    """地毯货号：这一行记成 skipped、原因 RUG_REASON（已经是 skipped 的不再改，只记一次）。返回这一款的结果。"""
+    now = now_iso()
+    with ctx.db.tx() as conn:
+        row = conn.execute("SELECT state FROM size_packs WHERE code = ?", (code,)).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO size_packs(code, state, attempts, last_error, created_at, updated_at)"
+                " VALUES(?, ?, 0, ?, ?, ?) ON CONFLICT(code) DO NOTHING",
+                (code, SKIPPED, RUG_REASON, now, now),
+            )
+        elif row[0] != SKIPPED:
+            conn.execute(
+                "UPDATE size_packs SET state = ?, last_error = ?, updated_at = ? WHERE code = ?",
+                (SKIPPED, RUG_REASON, now, code),
+            )
+    return {"code": code, "state": SKIPPED, "reason": RUG_REASON}
 
 
 def due(ctx: Ctx, now: dt.datetime | None = None) -> list[str]:
@@ -870,6 +907,10 @@ def _build(
     if not found:
         raise StageError(f"{code} 不在已上架的款里")
     row = found[0]
+    if listed_table.category_of(ctx, row) == stores.CATEGORY_RUG:
+        if dry_run:
+            return {"code": code, "dry_run": True, "state": SKIPPED, "reason": RUG_REASON}
+        return _skip(ctx, code)
     pack = get(ctx, code)
     if pack is None and not dry_run:
         with ctx.db.tx() as conn:
@@ -1046,7 +1087,10 @@ def run(ctx: Ctx, *, limit: int = RUN_LIMIT) -> dict[str, Any]:
             out["busy"] = out.get("busy", 0) + 1
             continue
         state = result.get("state")
-        out["built" if state == "ok" else "none" if state == "none" else "failed"] += 1
+        if state == SKIPPED:
+            out["skipped"] = out.get("skipped", 0) + 1
+        else:
+            out["built" if state == "ok" else "none" if state == "none" else "failed"] += 1
         out["results"].append(
             {k: result.get(k) for k in ("code", "state", "method", "decided_by", "error", "notified") if result.get(k)}
         )

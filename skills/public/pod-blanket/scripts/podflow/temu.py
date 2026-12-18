@@ -33,6 +33,8 @@
   「选中的款」另写「当前环节」「环节开始」「妙手 ID」「标题同步」四列（表格信息 extra_fields 里有了才写）。
 - 标题同步：人在表里改了上架标题（cells.py 读回），合规的按环节生效：还没建箱的建箱时用，在采集箱的存回妙手（站点模式
   只改标题、读回核对，再核对品牌），发布中的等结果，已上架的走 Temu 官方接口（temu_open，没接上时记「要人去 Temu 改」）。
+- 地毯素材（rug.py，2026-12-18）只交 mooya 上架（temu.engine: mooya）：本机引擎不给它准备上架图、不写标题、不建箱；
+  人改的地毯标题不跑本机毛毯规则，原样交 mooya（title_sync.save_human_title）。
 """
 
 from __future__ import annotations
@@ -55,6 +57,7 @@ from . import (
     listing,
     miaoshou,
     mooya,
+    rug,
     store,
     stores,
     table_registry,
@@ -157,6 +160,8 @@ TITLE_HELP = (
 )
 STORE_HELP = "程序写：选款时在候选表勾的店铺。要改店铺在 POD 对话里说（已经在上架的店去不掉）。"
 CODE_HELP = "程序写：mooya 按店铺前缀续的货号（如 FLow0006），也是妙手里的主货号和 SKU 货号、mooya 交付包的名字。"
+# 本机引擎（temu.engine: local）遇到地毯素材：地毯样板、地毯标题规则都在 mooya
+RUG_LOCAL_NOTE = "地毯款只交 mooya 上架（temu.engine 要是 mooya）"
 _FAILURES = (feishu.FeishuError, store.StorageError, OSError, httpx.HTTPError, KeyError)
 
 
@@ -595,6 +600,8 @@ def blocker(ctx: Ctx, row: dict[str, Any]) -> str | None:
         from . import mooya_listing  # mooya 模式：上架图与标题在 mooya 准备
 
         return mooya_listing.blocker(ctx, row)
+    if rug.is_rug_asset(ctx, row["asset_id"]):
+        return RUG_LOCAL_NOTE
     if not row.get("code"):
         if row.get("code_error"):
             return f"货号没领到：{row['code_error']}"[:200]
@@ -626,7 +633,8 @@ def confirm(
 ) -> dict[str, Any]:
     """确认上架这几款（勾了「确认上架」/ 对话里说 / 全自动由程序确认）：定了的店里待上架、没上成的进 queued。
     返回 {queued, already, rejected[{asset_id, reason}], held}。
-    titles：表里「上架标题」那一格；和库里的不一样就是人改过，按同一套规则复核，不合规这一款不上（原因记在店铺行上，备注里看得到）。
+    titles：表里「上架标题」那一格；和库里的不一样就是人改过，按同一套规则复核，不合规这一款不上（原因记在店铺行上，备注里看得到）；
+    地毯素材不跑本机毛毯规则，原样交 mooya 复核（title_sync.save_human_title）。
     stores_only：只确认这几家店（全自动只管开着的店）。人确认（source 不是 auto）时顺带解除暂停；程序确认跳过暂停着的款。"""
     if not enabled(ctx):
         raise StageError("上架没打开：temu.enabled 要开着、temu.stores 要配店铺")
@@ -653,8 +661,10 @@ def confirm(
         edited = ((titles or {}).get(asset_id) or "").strip()
         current = (temu_title.get(ctx, asset_id) or {}).get("title") or ""
         if edited and edited != current.strip():
+            from . import title_sync  # 标题同步依赖本模块，放到用时再导入
+
             try:
-                temu_title.save_human(ctx, asset_id, edited, by=by, limit=_title_limit(ctx), via="selected")
+                title_sync.save_human_title(ctx, asset_id, edited, by=by, limit=_title_limit(ctx), via="selected")
             except StageError as exc:
                 for row in todo:
                     _update(ctx, row, last_error=str(exc)[:500], error_kind=ERROR_REJECTED)
@@ -775,12 +785,14 @@ def _creatable(ctx: Ctx) -> bool:
 
 
 def _prepare_targets(ctx: Ctx) -> list[str]:
-    """定了店铺、套图出完、还没准备好上架图或标题的款（先准备好，人看了标题再勾确认上架）。"""
+    """定了店铺、套图出完、还没准备好上架图或标题的款（先准备好，人看了标题再勾确认上架）。地毯素材不在本机准备。"""
     out: list[str] = []
     seen: set[str] = set()
-    for row in _rows(ctx, (STATE_CHOSEN, STATE_QUEUED)):
+    rows = _rows(ctx, (STATE_CHOSEN, STATE_QUEUED))
+    rugs = rug.rug_assets(ctx, [r["asset_id"] for r in rows])
+    for row in rows:
         asset_id = row["asset_id"]
-        if asset_id in seen:
+        if asset_id in seen or asset_id in rugs:
             continue
         seen.add(asset_id)
         current = temu_assets.latest_ok_set(ctx, asset_id)
@@ -2293,8 +2305,9 @@ _STUCK_STAGES = frozenset(
 
 def alerts(ctx: Ctx) -> list[dict[str, Any]]:
     """上架这一路要人看的：没上成、领号失败满次数、品牌写不上、卡在同一环节太久、图片链接快到期、标题不合规 / 没同步上、
-    Temu 驳回。[{asset_id, store, code, kind, text}]（每（款, 店）一条，最要紧的那一件）。"""
-    from . import title_sync  # 标题同步依赖本模块，放到用时再导入
+    Temu 驳回，以及地毯扩图没扩成 / 一直没扩成的（rug_canvas.alerts，还没有地毯素材，按原图记）。
+    [{asset_id, store, code, kind, text}]（每（款, 店）一条，最要紧的那一件）。"""
+    from . import rug_canvas, title_sync  # 都依赖本模块，放到用时再导入
 
     if not enabled(ctx):
         return []
@@ -2353,7 +2366,7 @@ def alerts(ctx: Ctx) -> list[dict[str, Any]]:
             row = next((r for r in items if r.get("code") == goods["code"] and r["store_key"] == goods["store_key"]), None)
             if row:
                 add(row, "temu", f"Temu 驳回：{goods['status']}")
-    return out
+    return out + rug_canvas.alerts(ctx)
 
 
 def notify_failed(ctx: Ctx, asset_ids: list[str]) -> dict[str, Any]:

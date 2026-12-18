@@ -14,6 +14,8 @@
   命名 1.jpg…10.jpg（原 image_sort_key 对 001–010 排出来的先后不变）。
 - 存放：exports/temu/<IMG>/<SS>/<n>.jpg（以 OSS 为准），当场传 OSS、签 `temu.images.link_days` 天的链接给妙手；
   另打上架图包（`<货号>/1.jpg…10.jpg`，和以前「店铺轮播图/FLRxxxx/」一样），链接给「已上架的款」。
+- 地毯素材的套图（rug.py，2026-12-18，`mooya.preset_rug`）：上面的 10 张图位都是毛毯的，不在本机校验；地毯只交 mooya 上架，
+  图位由 mooya 建单预检按地毯样板查。
 """
 
 from __future__ import annotations
@@ -27,7 +29,7 @@ from typing import Any
 
 from PIL import Image
 
-from . import gift_fold, mooya, scenes, store, trace
+from . import gift_fold, mooya, rug, scenes, store, trace
 from .context import Ctx
 from .db import log_event
 from .stages.common import StageError
@@ -192,9 +194,20 @@ def readiness(ctx: Ctx, asset_id: str, *, slots: bool = True) -> str | None:
     return None
 
 
+def is_rug_set(ctx: Ctx, set_id: str) -> bool:
+    """这一套是地毯素材的套图（毛毯的图位校验不适用）。"""
+    return (
+        ctx.db.scalar(
+            "SELECT a.status FROM scene_sets s JOIN assets a ON a.asset_id = s.asset_id WHERE s.set_id = ?",
+            (set_id,),
+        )
+        == rug.RUG_STATUS
+    )
+
+
 def slot_check(ctx: Ctx, set_id: str) -> list[str]:
-    """这套套图的图位校验（关着 temu.images.check_slots 时不查）：对不上的地方，空 = 过了。"""
-    if not ctx.setting("temu.images.check_slots", True):
+    """这套套图的图位校验（关着 temu.images.check_slots 时、地毯套图不查）：对不上的地方，空 = 过了。"""
+    if not ctx.setting("temu.images.check_slots", True) or is_rug_set(ctx, set_id):
         return []
     return slot_problems(_delivery(ctx, set_id))
 

@@ -15,6 +15,9 @@
 - 这一天的数到哪一步（`day_state`，2026-11-27，feature-plans/pod-orders-watch）：到齐 / 还不全（零点之后的单进来过、
   次日的单还没进来过，标题写「（还不全）」）/ 没进单（妙手最新一单早于这一天零点：一单都没进来，不是卖了 0 件；红色卡片、
   不列各店的 0 件，写明怎么处理）。今天只在停单时（orders_watch 的 stall_hours）算没进单。补发的更正卡标题写「（更正）」。
+- 地毯（2026-12-18，feature-plans/pod-rug）：地毯店和同一家 Temu 店的毛毯店是同一个 shopId，照旧合成一行（那一行的名字用毛毯
+  那家的，后面写「（含地毯）」）；排名里地毯货号后面写「地毯」。地毯店按本机店铺配置（category: rug）或 mooya 报的 category /
+  titleRules 认。
 """
 
 from __future__ import annotations
@@ -24,7 +27,7 @@ import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from . import digest, lease, listed_table, mooya, notify
+from . import digest, lease, listed_table, mooya, notify, stores
 from .config import ConfigError
 from .context import Ctx
 from .stages.common import StageError
@@ -146,6 +149,26 @@ def _label_order(label: str) -> tuple[int, str]:
     return (int(m[1]) if m else 999, label or "")
 
 
+# 合店时的品类标注：一行里合进了地毯店
+RUG_MERGED = "（含地毯）"
+
+
+def _rug_keys(ctx: Ctx) -> set[str]:
+    """本机配的地毯店的 key（mooya 那边这条流水线上的店和本机同 key）。"""
+    try:
+        return {s.key for s in stores.all_stores(ctx) if s.category == stores.CATEGORY_RUG}
+    except ConfigError:
+        return set()
+
+
+def _is_rug_store(item: dict[str, Any], rug_keys: set[str]) -> bool:
+    """mooya 按天销量里的一家店是不是地毯店：本机配成地毯的 key，或 mooya 报的 category / titleRules 是 rug。"""
+    return (
+        str(item.get("key") or "") in rug_keys
+        or stores.CATEGORY_RUG in (item.get("category"), item.get("titleRules"))
+    )
+
+
 def fetch(ctx: Ctx, day: str) -> dict[str, Any]:
     """各客户端的 mooya 按天销量合成一份：{date, stores, codes, totals, ordersSyncedAt, ordersThrough, complete, errors}。
     哪个客户端读不到写进 errors（mooya 还没上这个接口也是）；一个都没读到时 stores 为空、ok 为假。
@@ -160,6 +183,9 @@ def fetch(ctx: Ctx, day: str) -> dict[str, Any]:
     through: list[dt.datetime | None] = []
     complete = True
     got = 0
+    rug_keys = _rug_keys(ctx)
+    # 每一行合进了哪几种店（True = 地毯店）：毛毯店的名字优先，合进了地毯店的行名字后面写 RUG_MERGED
+    kinds: dict[str, set[bool]] = {}
     with mooya.Pool(ctx) as pool:
         for client in listed_table.ledger_clients(ctx):
             try:
@@ -176,18 +202,27 @@ def fetch(ctx: Ctx, day: str) -> dict[str, Any]:
             for item in data.get("stores") or []:
                 shop = str(item.get("shopId") or "")
                 key = shop or f"{client}:{item.get('key')}"
+                rug = _is_rug_store(item, rug_keys)
+                named = {
+                    "label": str(item.get("label") or item.get("key") or ""),
+                    "name": str(item.get("column") or item.get("label") or item.get("key") or ""),
+                }
                 row = stores.setdefault(
                     key,
                     {
                         "shopId": shop or None,
-                        "label": str(item.get("label") or item.get("key") or ""),
-                        "name": str(item.get("column") or item.get("label") or item.get("key") or ""),
+                        **named,
                         "units": 0,
                         "orders": 0,
                         "activeCodes": 0,
                         "newCodes": 0,
                     },
                 )
+                seen_kinds = kinds.setdefault(key, set())
+                if not rug and seen_kinds == {True}:
+                    # 先到的是同一家店的地毯店：名字换成毛毯店的
+                    row.update(named)
+                seen_kinds.add(rug)
                 for name in ("units", "orders", "activeCodes", "newCodes"):
                     row[name] += int(item.get(name) or 0)
                 if shop:
@@ -196,20 +231,24 @@ def fetch(ctx: Ctx, day: str) -> dict[str, Any]:
                     seen["units"] = max(seen["units"], int(item.get("unmatchedUnits") or 0))
                     seen["orders"] = max(seen["orders"], int(item.get("unmatchedOrders") or 0))
             for item in data.get("codes") or []:
-                codes.append(
-                    {
-                        "code": str(item.get("code") or ""),
-                        "store": str(item.get("label") or item.get("store") or ""),
-                        "units": int(item.get("units") or 0),
-                        "orders": int(item.get("orders") or 0),
-                        "isNew": bool(item.get("isNew")),
-                        "unitsTotal": item.get("unitsTotal"),
-                    }
-                )
+                entry = {
+                    "code": str(item.get("code") or ""),
+                    "store": str(item.get("label") or item.get("store") or ""),
+                    "units": int(item.get("units") or 0),
+                    "orders": int(item.get("orders") or 0),
+                    "isNew": bool(item.get("isNew")),
+                    "unitsTotal": item.get("unitsTotal"),
+                }
+                # 货号那一条的 store 是店铺 key（label 是「1店」，两个品类一样）
+                if str(item.get("store") or "") in rug_keys:
+                    entry["rug"] = True
+                codes.append(entry)
     for key, row in stores.items():
         lost = unmatched.get(row["shopId"] or "") or {"units": 0, "orders": 0}
         row["unmatchedUnits"] = lost["units"]
         row["unmatchedOrders"] = lost["orders"]
+        if kinds.get(key) == {True, False}:
+            row["name"] += RUG_MERGED
     ordered = sorted(stores.values(), key=lambda s: _label_order(s["label"]))
     codes.sort(key=lambda c: (-c["units"], -c["orders"], c["code"]))
     known = [s for s in synced if s is not None]
@@ -272,7 +311,7 @@ def _store_line(store: dict[str, Any]) -> str:
 
 
 def _code_line(rank: int, item: dict[str, Any]) -> str:
-    who = f"{item['code']} {item['store']}".strip()
+    who = f"{item['code']} {item['store']}{' 地毯' if item.get('rug') else ''}".strip()
     bits = [f"{item['units']} 件"]
     if item["orders"] != item["units"]:
         bits.append(f"{item['orders']} 单")

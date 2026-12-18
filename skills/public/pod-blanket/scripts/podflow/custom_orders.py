@@ -15,6 +15,7 @@
   效果图没做成不挡成图（卡片上写原因）。
 - 每单一行 custom_orders（CO…）：queued → running → done / failed。后台 kind custom 一单一个（`podctl custom run CO…`），
   按拉起先后排队：前面在做的不到 MAX_RUNNING 单、内存够（memguard chat_ratio）才开始，等的时候放下库连接。
+- 地毯货号（2026-12-18，feature-plans/pod-rug）：认货号时直接回「地毯定制暂不支持」，不记单、不出图、不调 mooya。
 """
 
 from __future__ import annotations
@@ -87,6 +88,8 @@ EDIT_TRIES = 2
 FIT_TRIES = 2
 STATES = ("queued", "running", "done", "failed")
 FINAL_STATES = ("done", "failed")
+# 地毯货号（2026-12-18，feature-plans/pod-rug）：定制的尺寸、改图都是毛毯的，地毯这一期不做
+RUG_REASON = "地毯定制暂不支持"
 SHOW_LIMIT = 10
 _FAILURES = (
     StageError,
@@ -155,13 +158,16 @@ def mockup_filename(code: str) -> str:
 
 
 def find(ctx: Ctx, text: str) -> dict[str, Any]:
-    """认货号（各店都认，不分大小写，没上架的也认）：{code, asset_id, item}；item 是「已上架的款」那一行，没上架为 None。"""
+    """认货号（各店都认，不分大小写，没上架的也认）：{code, asset_id, item}；item 是「已上架的款」那一行，没上架为 None。
+    地毯货号（listed_table.is_rug_code）直接报 RUG_REASON：记单、做图之前就挡下，不调 mooya、不花钱。"""
     from . import lookup  # 查询要读很多表，用时再导入
 
     raw = str(text or "").strip()
     code = lookup.resolve_code(ctx, raw)
     if not code:
         raise StageError(f"{raw} 不是认得的货号（已上架的款、各店领了号的款里都没有）")
+    if listed_table.is_rug_code(ctx, code):
+        raise StageError(f"{code} 是地毯款：{RUG_REASON}")
     rows = listed_table.rows(ctx, code=code)
     item = rows[0] if rows else None
     asset_id = (item or {}).get("asset_id") or ctx.db.scalar(

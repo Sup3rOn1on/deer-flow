@@ -1289,7 +1289,7 @@ CREATE TABLE IF NOT EXISTS rug_rows (
   updated_at TEXT NOT NULL
 );
 
--- 每张原图的地毯选款与扩图：decision 空 = 待选，approved / rejected / dismissed；stores_json 是勾了的地毯店 key
+-- 每张原图的地毯选款与扩图：decision 空 = 待选，approved / rejected；stores_json 是勾了的地毯店 key
 -- （地毯素材建好之前以这里为准，建好后以 store_listings 为准）；picked_* 是第一次勾的人和时刻（选中日、领号用）；
 -- canvas_state queued / running / done / failed / cancelled；rug_asset_id 是扩出来的地毯素材
 CREATE TABLE IF NOT EXISTS rug_items (

@@ -5,6 +5,8 @@
 卡片上的链接在卡片发出时就定死了，所以按看卡片的人算：工作台 / 已选款卡由渠道传 --viewer（点的人）；机器人回复里给的链接
 按沙箱里发消息的人（DEERFLOW_CHANNEL_USER_ID）；推送的卡片按收通知的那个人（notify.feishu.receive_id，是 chat_id 时在渠道
 会话表里反查）。
+落到的那个任务有地毯候选表时（2026-12-18，rug_tables）另给一条 rug_url（毛毯、地毯两条「选款表」）；挑哪张表、待选几张
+照旧按毛毯候选表算。
 """
 
 from __future__ import annotations
@@ -83,8 +85,9 @@ def _pending(ctx: Ctx, seed_ids: list[str]) -> dict[str, int]:
 
 
 def person_table(ctx: Ctx, open_id: str) -> dict[str, Any] | None:
-    """这个人这周最近一次上传那天的候选表：{seed_id, day, url}。这周没传过、那天的表都归档了或还没建好时返回 None。"""
-    from . import books, candidates, shelf  # 都依赖表格模块，放到用时再导入
+    """这个人这周最近一次上传那天的候选表：{seed_id, day, url}（那个任务有地毯候选表时再带 rug_url）。这周没传过、那天的表
+    都归档了或还没建好时返回 None。"""
+    from . import books, candidates, rug_tables, shelf  # 都依赖表格模块，放到用时再导入
 
     today = books.local_day(ctx, now_iso())
     if today is None:
@@ -111,7 +114,13 @@ def person_table(ctx: Ctx, open_id: str) -> dict[str, Any] | None:
     for row in order:
         url = candidates.table_link(ctx, row["seed_id"])
         if url:
-            return {"seed_id": row["seed_id"], "day": day, "url": url}
+            rug_url = rug_tables.table_link(ctx, row["seed_id"])
+            return {
+                "seed_id": row["seed_id"],
+                "day": day,
+                "url": url,
+                **({"rug_url": rug_url} if rug_url else {}),
+            }
     return None
 
 

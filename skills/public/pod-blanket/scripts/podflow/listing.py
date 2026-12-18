@@ -18,11 +18,10 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from . import feishu, feishu_table, lease, store, table_registry, trace
+from . import feishu, feishu_table, labels, lease, store, table_registry, trace
 from .context import Ctx
 from .db import log_event
 from .stages.common import StageError, task_label
-from .stages.plan import asset_label_of
 from .util import dumps, now_iso, parse_iso, utcnow
 
 STATE_PENDING = feishu_table.LISTING_PENDING
@@ -334,7 +333,7 @@ def set_state(
         _save(conn, asset_id, row["record_id"], values, old, source="chat", by=by)
     return {
         "asset_id": asset_id,
-        "label": asset_label_of(ctx, asset_id),
+        "label": labels.asset(ctx, asset_id),
         "state": state,
         "listed_on": values["listed_on"],
         "note": values["note"],
@@ -387,7 +386,7 @@ def status(
         items.append(
             {
                 "asset_id": row["asset_id"],
-                "label": asset_label_of(ctx, row["asset_id"]),
+                "label": labels.asset(ctx, row["asset_id"]),
                 "seed_id": row["seed_id"],
                 "task": task_label(ctx, row["seed_id"]),
                 "state": state,

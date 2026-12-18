@@ -29,7 +29,6 @@ LABEL_SUFFIX = "（地毯）"
 
 DECISION_APPROVED = "approved"
 DECISION_REJECTED = "rejected"
-DECISION_DISMISSED = "dismissed"
 
 CANVAS_QUEUED = "queued"
 CANVAS_RUNNING = "running"
@@ -234,7 +233,7 @@ def blanket_labels(ctx: Ctx, source_ids: Iterable[str]) -> dict[str, list[str]]:
 
 def rug_labels(ctx: Ctx, source_ids: Iterable[str]) -> dict[str, list[str]]:
     """每张原图在地毯侧选了哪些店，给毛毯候选表的「地毯已选」：地毯素材建好了看它的 store_listings（没取消的），
-    还在扩图的看 rug_items 里勾着的店。地毯没选中 / 已清出的不算。"""
+    还在扩图的看 rug_items 里勾着的店。地毯没选中的不算。"""
     found = items(ctx, source_ids)
     rug_ids = {row["rug_asset_id"]: src for src, row in found.items()
                if row.get("decision") == DECISION_APPROVED and row.get("rug_asset_id")}

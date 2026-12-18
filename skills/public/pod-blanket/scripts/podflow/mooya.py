@@ -268,6 +268,37 @@ class Client:
             raise MooyaError("mooya 规格图案包没带 X-Spec-Pack 读数") from exc
         return {"zip": resp.content, "meta": head}
 
+    def outpaint(
+        self,
+        *,
+        data: bytes,
+        filename: str,
+        aspect: str,
+        rules: str,
+        placement: str | float,
+        client_ref: str = "",
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """保守扩图（2026-12-18，POD 地毯）：mooya 按 placement 把图案摆进 aspect 画布（fit = 按宽放满只补上下，
+        0.6–1.0 = 缩到这个比例四周补），按 rules 的规则补边，回 PNG。返回 {image: PNG 字节, meta: X-Outpaint 读数}；
+        一次一到三分钟，同一张图重试走 mooya 缓存。图已经是目标画幅、参数不对 400，扩图没成 502，存历史 / 记账失败 503。
+        timeout 只给这一个请求放长。"""
+        meta = {"aspect": aspect, "rules": rules, "placement": placement, "client_ref": client_ref}
+        resp = self._request(
+            "POST",
+            "/outpaint",
+            data={"meta": json.dumps(meta, ensure_ascii=False)},
+            files={"image": (filename, data, "application/octet-stream")},
+            **({"timeout": httpx.Timeout(timeout, connect=30.0)} if timeout else {}),
+        )
+        try:
+            head = json.loads(resp.headers.get("X-Outpaint") or "")
+        except ValueError as exc:
+            raise MooyaError("mooya 扩图没带 X-Outpaint 读数") from exc
+        if not isinstance(head, dict):
+            raise MooyaError(f"mooya 扩图的 X-Outpaint 读数不是对象：{str(head)[:120]}")
+        return {"image": resp.content, "meta": head}
+
     def direct_edit(
         self,
         *,
