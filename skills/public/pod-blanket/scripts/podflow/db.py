@@ -1256,7 +1256,85 @@ CREATE INDEX IF NOT EXISTS ix_trace_ts ON trace_events(ts);
 CREATE INDEX IF NOT EXISTS ix_cell_log_asset ON table_cell_log(asset_id, log_id);
 CREATE INDEX IF NOT EXISTS ix_cell_log_code ON table_cell_log(code);
 CREATE INDEX IF NOT EXISTS ix_title_versions_asset ON listing_title_versions(asset_id, version_id);
+-- 地毯（2026-12-18，feature-plans/pod-rug）：同一张裂变图既能上毛毯也能上地毯。地毯选款按原图一行记在这几张表，
+-- 毛毯的 reviews / assets.human_decision 不动；地毯款是扩图出来的 2:3 画布，另建一张素材（assets.status = 'rug'，
+-- 不设 parent_asset_id），领号、套图、上架、「选中的款」那一行都挂在那张素材上（rug_items.rug_asset_id）。
+-- 一个任务一张地毯候选表：wanted_* 是什么时候、谁要的（新任务自动 / 「加地毯表」），table_id 建好才有
+CREATE TABLE IF NOT EXISTS rug_tables (
+  seed_id TEXT PRIMARY KEY REFERENCES seeds(seed_id),
+  wanted_by TEXT,
+  wanted_at TEXT NOT NULL,
+  table_id TEXT,
+  url TEXT,
+  table_name TEXT,
+  accepted_at TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  folder_state TEXT,
+  folder_attempts INTEGER NOT NULL DEFAULT 0,
+  folder_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 地毯候选表里每张原图一行（state 是写进表的选款结果）
+CREATE TABLE IF NOT EXISTS rug_rows (
+  asset_id TEXT PRIMARY KEY REFERENCES assets(asset_id),
+  seed_id TEXT NOT NULL,
+  record_id TEXT,
+  state TEXT,
+  synced_at TEXT,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT,
+  updated_at TEXT NOT NULL
+);
+
+-- 每张原图的地毯选款与扩图：decision 空 = 待选，approved / rejected / dismissed；stores_json 是勾了的地毯店 key
+-- （地毯素材建好之前以这里为准，建好后以 store_listings 为准）；picked_* 是第一次勾的人和时刻（选中日、领号用）；
+-- canvas_state queued / running / done / failed / cancelled；rug_asset_id 是扩出来的地毯素材
+CREATE TABLE IF NOT EXISTS rug_items (
+  asset_id TEXT PRIMARY KEY REFERENCES assets(asset_id),
+  seed_id TEXT NOT NULL,
+  decision TEXT,
+  decided_by TEXT,
+  decided_at TEXT,
+  note TEXT,
+  reason TEXT,
+  stores_json TEXT,
+  picked_by TEXT,
+  picked_at TEXT,
+  canvas_state TEXT,
+  canvas_attempts INTEGER NOT NULL DEFAULT 0,
+  canvas_error TEXT,
+  canvas_next_at TEXT,
+  canvas_meta_json TEXT,
+  rug_asset_id TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+-- 程序上次写进地毯候选表那一行的店铺勾与货号（同 candidate_codes：回读时分清人改还是程序写的）
+CREATE TABLE IF NOT EXISTS rug_codes (
+  asset_id TEXT PRIMARY KEY,
+  record_id TEXT NOT NULL,
+  value TEXT,
+  updated_at TEXT NOT NULL
+);
+
+-- 程序上次写进「地毯已选」（毛毯候选表）/「毛毯已选」（地毯候选表）那一格的值
+CREATE TABLE IF NOT EXISTS category_mirrors (
+  table_id TEXT NOT NULL,
+  record_id TEXT NOT NULL,
+  value TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (table_id, record_id)
+);
+
 CREATE INDEX IF NOT EXISTS ix_listed_metrics_code ON listed_metrics(code, metric_id);
+CREATE INDEX IF NOT EXISTS ix_rug_rows_seed ON rug_rows(seed_id);
+CREATE INDEX IF NOT EXISTS ix_rug_items_seed ON rug_items(seed_id);
+CREATE INDEX IF NOT EXISTS ix_rug_items_rug ON rug_items(rug_asset_id);
+CREATE INDEX IF NOT EXISTS ix_rug_items_canvas ON rug_items(canvas_state);
 CREATE INDEX IF NOT EXISTS ix_scene_set_flags_asset ON scene_set_flags(asset_id);
 CREATE INDEX IF NOT EXISTS ix_listed_rows_asset ON listed_rows(asset_id);
 CREATE INDEX IF NOT EXISTS ix_mooya_listings_listing ON mooya_listings(listing_id);
@@ -1380,6 +1458,11 @@ TABLES = (
     "analyze_queue",
     "push_log",
     "push_files",
+    "rug_tables",
+    "rug_rows",
+    "rug_items",
+    "rug_codes",
+    "category_mirrors",
 )
 # 自增主键的表（整库复制后要把序列挪到最大值之后）
 SERIAL_COLUMNS = (
