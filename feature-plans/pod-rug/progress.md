@@ -17,6 +17,7 @@
 - 2026-12-18 合并时定 / 改（README 已同步）：扩图端点回 502 + JSON 错误记次数（网关层 502 仍不记）；去掉没有调用方的 `rug_canvas.dismiss` 与「已清出」结论；交付包带地毯款（以合并后的 `scenes.approved_assets` 为准，下游那一路在隔离副本里看不到这处改动）；「已上架的款」人改地毯标题改用 `title_sync.save_human_title`；对话里要地毯货号的规格图当场拒（`cli._require_listed`）；`listing` / `ui.originals` / 套图压缩包设计图名改用 `labels.asset`（带「（地毯）」）。
 - 2026-12-18 验证：
   - SQLite 全量：4 路并行，338 + 286 + 299 + 297 = **1220 passed**，退出码都是 0（约 34 分钟）。
+  - Postgres 模式（`pod_blanket_test`；网关镜像一次性容器，代码只读挂载、借网关网络、`flock` 防并发、连接串不是测试库就不跑）：3 个地毯测试文件 + `test_maintenance_purge` / `test_job_redo` / `test_tasks` / `test_shelf` / `test_dashboard` / `test_feishu_table` / `test_store_boards` / `test_scenes`，**168 passed**（42 分 47 秒）。
   - 网关 `backend/tests/test_channels_fork_pod.py`：**162 passed**（新加 `test_rug_add_*` 与两段链接断言；宿主机 venv 的 langgraph 太旧，用网关镜像起一次性容器、网关 venv 只读挂载、断网跑）。
   - ruff：全部改过的 Python 文件 `All checks passed!`；`pod_cards.py` 与网关测试 `ruff format --check` 干净。
 
