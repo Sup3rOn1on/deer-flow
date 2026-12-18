@@ -1,11 +1,11 @@
 # Active Context
-[Last Updated: 2026-12-15]
+[Last Updated: 2026-12-18]
 
 ## 当前焦点
 
 1. **POD 网页端（`feature-plans/pod-web-console/`，12-07 23:08 上线，待成员试用）**：前端常驻生产模式（`next start`，约 0.1G，上限 1G；`scripts/fork/build-frontend.sh` 限内存构建）；网关插件 `pod_web` 给侧栏「POD 推送 / 工作台 / 快捷」——推送按引擎 `push_log` 原样回放（22:55 上线，23:36 第一批真推送已入表），工作台和快捷复用飞书 `pod_cards` 的卡片与按钮；网页对话按飞书绑定写 `channel_user_id`；开 `agents_api`。7 个账号都能网页登录（4 人的初始密码在 `backend/.deer-flow/member_web_credentials.txt`）。**下一步**：把初始密码发给 4 位成员；明早 10:00 动销报告、销量进网页「推送群」核对；成员试工作台写操作、规格图 / 定制 / 传图；网页 pod-blanket 对话试 `--to-me`。
 2. **订单停单提醒与补发（`feature-plans/pod-orders-watch/`，11-27 18:51 上线，待单回来验证）**：11-22 06:58 起妙手没从 Temu 拉到单（mooya 拉妙手照常成功，11-24 重授后也没回来），推送群一连几天「六店 0 件」被当成没卖。现在一单都没进来的那天销量卡是红卡「（订单没进来）」；`notify.orders_watch` 在停单（妙手 20 小时没进新单 / mooya 3 小时没拉单）和恢复时各发一张，补单入完账（mooya 60 分钟没再收进新单）后补发停单那几天的「（更正）」和一张新动销汇总，停单期间首单不逐款推。18:52:51 已认出停单、「POD 订单停了」已发到群里；11-30 03:xx 复查仍停着（新动销、自动出规格图都因此没触发）。**下一步**：等人在妙手 ERP 点「同步订单」或重授；单回来后看恢复卡、11-22～11-26 五张更正卡、汇总卡，以及 `/work/tmp/ordwatch-backfill-watch.log` 里对 SQL 的核对。
-3. **Temu 半托全自动上架 + 已上架款监控（`feature-plans/pod-listing-autopilot/`、`feature-plans/pod-listed-monitoring/`）**：六家店都全自动（勾店铺 = 选中 + 上架，5 分钟犹豫期；引擎在 mooya）；自动化款 FLRP / JUHP / FLow / Deer / WMT / LMT 进「已上架的款」，mooya 上人工做的精作款（FLR / JUH / 05MT / 06MT）进「精作款」周表格。**11-13 接入 5店 / 6店**（妙手 20035566 / 20035620），11-15 读回 5店上架 74、6店 24；11-15 修好 W46 模板建画册超时导致新表缺「5店已选」「6店已选」（22:50 自愈）和 11-12 / 11-13 仪表盘末尾补卡叠在合计卡上（重建）。已上架款监控（11-09）：mooya 同步发布记录 / 授权 / 订单 / 售后，飞书 12 列程序列，首单推卡片。11-27 上了「建箱卡住」提醒（mooya 建箱重试 + 样板缺属性整店等待）。**下一步**：Temu 再加必填项时看推送群「N店建箱卡住」与补样板后自动接着建；5店 / 6店第一单后核认店与 12 列；WMT0054（定制款）等人处理（WMT0068 / 0069 额度不足写标题失败，11-16 00:08 重试后已发布）；11-26 前看 1店授权到期；稳定后删本机旧引擎代码与妙手密钥。
+3. **POD 地毯（`feature-plans/pod-rug/`，12-18 三路落码合并、全量测试过，未上线）**：同一张裂变图既能上毛毯也能上地毯：每个任务两张候选表（「… 毛毯候选」「… 地毯候选」，同一批图各选各的），两张表的「N店已选」带另一品类已选的店；勾地毯店 5 分钟后交 mooya `/outpaint` 扩成 2:3（摆法 fit），另建地毯款（`assets.status='rug'`），领 DTA…DTF 货号、出 `pod_rug` 套图、mooya 按地毯样板上架（2–6 店借 1 店样板，`shop_entry_from`）。只给开地毯后新上传的任务建表，老任务「加地毯表」。分支 `feat/pod-rug-category-willthefabulous-20261218`（worktree `/work/deerflow/deer-flow-rug`），mooya PR #17。**下一步**：推分支开 PR；mooya 先上 5175、写 `ai_temu_deerflow` 地毯店铺行（生产库，等用户确认）；线上 `podflow.yaml` 加地毯店、`preset_rug`、`day_blocks: 220`，合 PR 后主目录 pull（线上就是 `main`）；开 `rug.enabled`，每家地毯店先 box 一款核对（见 `feature-plans/pod-rug/progress.md`）。
 
 ## 最近完成
 
@@ -32,6 +32,7 @@
 
 ## 活跃 Feature 目录
 
+- `feature-plans/pod-rug/` — POD 地毯（毛毯 / 地毯分表选款、镜像标签与「N店已选」、mooya 扩图 2:3 → 地毯款 → 地毯套图 → 全自动上架；12-18 落码合并、全量测试过，待 PR 与 mooya 5175、生产库店铺行）
 - `feature-plans/pod-web-console/` — POD 网页端（前端常驻生产模式、`pod_web` 插件的推送 / 工作台 / 快捷三页、引擎 `push_log`、成员网页账号、网页对话认人；12-07 23:08 上线，待成员试用和第一批推送群推送进网页）
 - `feature-plans/pod-custom-orders/` — 定制订单出图（单聊「定制 货号 尺寸 内容」/ 照片图文一起发；mooya 直接编辑 + 叠线裁切，生产图 + 效果图只发本人；11-30 13:18 上线，试跑 4 单已发用户，等真实使用反馈）
 - `feature-plans/pod-orders-watch/` — 停单提醒与补发（销量卡分清「订单没进来」、停单 / 恢复在推送群提醒、单回来后补发更正卡与新动销汇总、停单期间首单不逐款推；11-27 18:51 上线，18:52 已认出 11-22 起的停单，等单回来验证）

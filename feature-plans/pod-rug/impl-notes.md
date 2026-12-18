@@ -48,7 +48,6 @@
   不跑毛毯图位校验（`candidate_stores._refusal`）。返回同 `_apply` 的 out 形状（chosen / codes / scenes / confirmed / selected / prepare）。
 - `cancel(ctx, source_id, *, by, reason)`：`decision='rejected'`；没有 R：`canvas_state` → cancelled（在跑的那一张扩完也不建 R）；
   有 R：R `human_decision='rejected'`、停 R 最近一套没出完的套图（`scenes.cancel`）、记事件 / trace。不动 R 的 store_listings（取消勾由 B 先按规则撤店）。
-- `dismiss(ctx, source_id, *, by)`：`decision='dismissed'`，扩图停；R 同 cancel。
 - `kick(ctx)` / `sync(ctx, *, once=False)` / `status(ctx)`：后台 `podctl rug canvases`。
 
 ### B 提供
@@ -71,7 +70,7 @@
   `CONCATENATE(IF(AND(NOT(ISBLANK(<选款结果>)),<N店列>),"N店 ",""), …, <镜像列>)`（字段引用 `bitable::$table[..].$field[..]`，复制表后
   要像 `repair_pick_field` 一样修表 id）；画册「N店已选」筛 `[店铺键, contains, "N店"]`（v3 读回写成 `intersects`，比较时当同一个，免得每次重写），
   卡片放主键、本表 N店勾、（毛毯表）「2D 标签」、镜像列。毛毯表只对有地毯表的任务升级（meta `rug.mirror` 记已升级的表），不动 `candidates.VIEWS_VERSION`。
-- 勾店 / 犹豫期：复用 `store_tick_pending`（主键按表）；`forget_pending` 改成按表删（别删掉另一张表的犹豫期勾）。犹豫期过了、仍勾着 →
+- 勾店 / 犹豫期：复用 `store_tick_pending`（主键按表）；`forget_pending` 改成按表删、必须传 `table_id=`（别删掉另一张表的犹豫期勾）。犹豫期过了、仍勾着 →
   `rug_canvas.queue(S, keys, by, at=首次看到勾的时刻)`。取消勾：还没 R 的从 `stores_json` 去掉；有 R 的对 R 照毛毯规则（UNSTARTED 才撤、
   mooya 取消成功才算，建箱 / 上架的把勾写回并写备注）；地毯店一个都不剩且「选中」也没勾 → `rug_canvas.cancel(S)`。
 - 选款完成（地毯表）：勾了「选中」或任一地毯店 → queue；进表满 10 分钟没勾 → `rug_items.decision='rejected'`（没选原因读回存
@@ -87,16 +86,17 @@
 
 - `sync`：持租约 `LEASE_KEY`；领 `canvas_state='queued'` 且 `canvas_next_at` 为空或已到的，最多 `rug.outpaint_settings(ctx)['max_in_flight']`
   路并发；读 S 的图（`store.ensure_local(ctx, assets.path)`），调 mooya `/outpaint`（multipart image + meta {aspect, rules, placement,
-  client_ref=S}）；出错分类同套图：401 / 403 写 meta 全局退避 30 分钟、连不上 / 5xx / 429 / 超时只结束这一轮不记次数、其余 4xx 记
-  `canvas_attempts`、满 `max_attempts` → failed（进「POD 待办」）。成功：存 `assets/rug/<S>/<R>.png`（走现有存储：本机 + storage_objects
+  client_ref=S}）；出错分类同套图：401 / 403 写 meta 全局退避 30 分钟、连不上 / 5xx / 429 / 超时只结束这一轮不记次数、其余 4xx 和
+  端点自己判的扩图没成（502 + JSON `error`，合并时定）记 `canvas_attempts`、满 `max_attempts` → failed（进「POD 待办」）。成功：存 `assets/rug/<S>/<R>.png`（走现有存储：本机 + storage_objects
   待上传 OSS）、缩略图、sha256 / 宽高；建 R（`db.next_id(..., 'asset')`）、`rug_items.rug_asset_id` + done + `canvas_meta_json`（mooya 读数
   `X-Outpaint`）；这一刻 decision 已不是 approved（被 cancel）就不建 R；然后 `apply_stores(R, picked_keys(item), at=picked_at)`。
 - 套图：R 的预设 = `rug.preset(ctx)`（不走 2D / 折叠）；`scenes._heal_plan` 与 `temu_assets` 的毛毯图位校验（10 张、blanket_04/05、尺码图第 10 张）
   对地毯套图不跑，缺图按 mooya `expected` / `actual` 判。
 - 上架：地毯店不传本机标题（mooya 按地毯规则写）；人改地毯标题（`temu.confirm` / `title_sync.handle_edit`）不跑本机毛毯规则复核
   （`temu_title.check_title`），原样交 mooya（409 时把 mooya 的原因写回备注）。
-- tick：`_auto_tick` 里 `rug.auto_want(ctx)`（开关开着时给新任务要地毯表）、有排队的扩图 `rug_canvas.kick`。
-- CLI：`podctl rug canvases [--once]`、`podctl rug status`、`podctl table rug-add --seed S [--by …]`。
+- tick：`_auto_tick`（在 `cli.py`，不在 `tick.py`）里 `rug.auto_want(ctx)`（开关开着时给新任务要地毯表）、有排队的扩图 `rug_canvas.kick`。
+- CLI：`podctl rug canvases [--once] [--retry] [--detach]`、`podctl rug status`、`podctl table rug-add --seed S [--by …]`；
+  对话里要地毯货号的规格图，`cli._require_listed` 按 `size_packs.refusal` 当场拒。
 - doctor：开了 `rug.enabled` 要有地毯店；地毯店在 mooya `/temu/stores` 里 `titleRules == 'rug'`、同 key / 前缀 / 列名；mooya `/health` 预设里有
   `rug.preset`；`rug.outpaint` 配置合法。
 
@@ -106,9 +106,9 @@
   （`SELECTED_VIEWS_VERSION` 3，模板表一起升级）；R 那一行的素材称呼带「（地毯）」、缩略图 / 原图 / 下载图案是 2:3 画布。
 - 「已上架的款」：加「品类」列（店铺 key 的 `Store.category`，读 mooya 底账时按店铺列名 / key 对上）；人改地毯标题交 mooya（不跑本机毛毯规则）。
 - 规格图（`size_packs`）：地毯货号不出毛毯规格图，新动销卡片写「地毯规格图暂不支持」；定制（`custom_orders`）遇到地毯货号回提示、不出图。
-- 查款（`lookup`）：地毯货号认得、显示地毯那一套；仪表盘按店铺 key + 品类计数（两个品类都叫「1店」不能撞），地毯选中 / 上架另起一行；
-  汇总里的毛毯计数排除 R。
-- 称呼（`labels.asset_label_of`）：R 加 `rug.LABEL_SUFFIX`。
+- 查款（`lookup`）：地毯货号认得、显示地毯那一套；仪表盘按店铺 key + 品类计数（两个品类都叫「1店」不能撞），整体一行另加「地毯选中」
+  「地毯自动化上架（按选中日）」两列（`FIELDS_VERSION` 6）；汇总里的毛毯计数排除 R。
+- 称呼：`labels.asset` / `labels.assets` 给 R 加 `rug.LABEL_SUFFIX`；`stages/plan.asset_label_of` 不加，给人看的地方用 `labels.asset`。
 
 ## 测试
 
