@@ -8,6 +8,9 @@
   原图下载链接是 OSS 签名链接（不占飞书空间），快到期时续签，原图还没传到 OSS 时先不放、之后补上。
   逐条记失败次数，满 MAX_ATTEMPTS 次不再自动重试；同一时刻只有一个同步进程（库里的租约）。
 - 触发：选款「选中」后 `kick()`；巡检时再 `kick()` 一次（补漏、续签、还没进知识库的再试）。
+- 地毯（2026-12-18，feature-plans/pod-rug）：地毯款（扩成 2:3 的地毯素材 R，rug.py）也是选中的款，和毛毯款在同一张表，
+  一款一个品类一行，归到它原图那个任务的那一天。开着 rug.enabled 时多一列「品类」（毛毯 / 地毯）和「毛毯」「地毯」两个
+  表格视图（视图版本 3）。R 那一行素材名字带「（地毯）」，缩略图、尺寸、下载图案是它自己的画布，方向、模型、出图方式沿用原图。
 """
 
 from __future__ import annotations
@@ -21,7 +24,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from . import bg, feishu, images, lease, limits, store, table_registry
+from . import bg, feishu, images, labels, lease, limits, rug, store, stores, table_registry
 from . import fields as field_dict
 from .context import Ctx
 from .db import log_event
@@ -34,7 +37,6 @@ from .stages.common import (
 )
 from .stages.plan import (
     asset_label,
-    asset_label_of,
     brief_line,
     direction_summary,
     direction_tag,
@@ -260,10 +262,26 @@ SELECTED_FRONT = ("素材", "缩略图", PATTERN_FIELD, "下载套图", DOWNLOAD
 # 版本 4（2026-10-30）：开着 Temu 时当前环节等四列跟在上架备注后面
 LAYOUT_VERSION = 4
 # 「选中的款」默认视图这一套的版本，记在表格信息的 views_version（没记的是第一套：表格「待上架」+ 画册「看图」+ 表格
-# 「已上架」「全部」）。版本 2（2026-10-30）：全部 · 看图 · 待上架 · 上架中 · 已上架（views.ensure_selected_views）
-SELECTED_VIEWS_VERSION = 2
-# 表格信息 views 里四个表格视图的键（另有画册 gallery）
+# 「已上架」「全部」）。版本 2（2026-10-30）：全部 · 看图 · 待上架 · 上架中 · 已上架（views.ensure_selected_views）。
+# 版本 3（2026-12-18，feature-plans/pod-rug）：开着 rug.enabled 时再加表格「毛毯」「地毯」（按「品类」筛，列照「全部」，
+# ensure_category_views）；关着时和版本 2 一样，之后打开地毯再补这两个（category_views_ready）
+SELECTED_VIEWS_VERSION = 3
+# 表格信息 views 里四个表格视图的键（另有画册 gallery；开着地毯时还有 CATEGORY_VIEWS 的两个）
 SELECTED_GRIDS = ("all", "pending", "in_progress", "listed")
+# 品类（2026-12-18，feature-plans/pod-rug）：毛毯、地毯同一张「选中的款」，一款一个品类一行（地毯款是扩成 2:3 的那张素材）。
+# 开着 rug.enabled 时新表建表时就有这一列，已经建好的表在表格同步时补上、旧行一次性补品类（_ensure_category）
+CATEGORY_FIELD = "品类"
+CATEGORY_HELP = "程序写：这一款上的是毛毯还是地毯（地毯款是扩成 2:3 的那张图，素材名字带「（地毯）」）。不用改"
+CATEGORY_FIELDS: list[dict[str, Any]] = [
+    {
+        "field_name": CATEGORY_FIELD,
+        "type": 3,
+        "property": {"options": [{"name": name} for name in stores.CATEGORY_LABELS.values()]},
+        "description": {"disable_sync": True, "text": CATEGORY_HELP},
+    }
+]
+# 视图版本 3 的两个表格视图：{表格信息 views 里的键: 品类}；视图名就是品类的叫法（「毛毯」「地毯」）
+CATEGORY_VIEWS = {"blanket": stores.CATEGORY_BLANKET, "rug": stores.CATEGORY_RUG}
 
 _APPROVED = "a.human_decision = 'approved'"
 
@@ -280,6 +298,22 @@ def listing_enabled(ctx: Ctx) -> bool:
 def listing_ready(info: dict[str, Any] | None) -> bool:
     """这本表的「选中的款」已经有上架状态那一列（新建时带着，或之后补上了）。"""
     return LISTING_STATE_FIELD in set((info or {}).get("extra_fields") or [])
+
+
+def category_ready(info: dict[str, Any] | None) -> bool:
+    """这一份「选中的款」已经有「品类」那一列（开着地毯时新建的带着，或之后补上了）。"""
+    return CATEGORY_FIELD in set((info or {}).get("extra_fields") or [])
+
+
+def category_views_ready(info: dict[str, Any] | None) -> bool:
+    """这一份「选中的款」已经记下「毛毯」「地毯」两个视图。"""
+    found = (info or {}).get("views") or {}
+    return all(found.get(key) for key in CATEGORY_VIEWS)
+
+
+def category_of(ctx: Ctx, asset_id: str) -> str:
+    """「品类」那一格写什么：「毛毯」/「地毯」（rug.category_of_asset）。"""
+    return stores.CATEGORY_LABELS[rug.category_of_asset(ctx, asset_id)]
 
 
 def link_field(info: dict[str, Any] | None) -> str:
@@ -420,8 +454,10 @@ def _create_base(ctx: Ctx, api: feishu.Client) -> dict[str, Any]:
     )["app"]
     app_token = app["app_token"]
     listing_on = listing_enabled(ctx)
-    extra = (LISTING_FIELDS if listing_on else []) + (
-        DOWNLOAD_FIELDS if downloads.enabled(ctx) else []
+    extra = (
+        (LISTING_FIELDS if listing_on else [])
+        + (DOWNLOAD_FIELDS if downloads.enabled(ctx) else [])
+        + (CATEGORY_FIELDS if rug.enabled(ctx) else [])
     )
     table_id = api.call(
         "POST",
@@ -476,9 +512,10 @@ def _create_base(ctx: Ctx, api: feishu.Client) -> dict[str, Any]:
         "created_at": now_iso(),
         "shared_with": shared,
         "seed_files": {},
-        # 建表时 FIELDS 已含后加的列（开着上架状态、下载确认时也带上那几列），不用再补；新表没有旧行要补「待上架」
+        # 建表时 FIELDS 已含后加的列（开着上架状态、下载确认、地毯时也带上那几列），不用再补；新表没有旧行要补「待上架」、品类
         "extra_fields": sorted(f["field_name"] for f in SCENE_FIELDS + extra),
         "listing_backfilled": listing_on,
+        "category_backfilled": rug.enabled(ctx),
         # 新表的下载链接那一列就叫「下载图案」
         "pattern_field": True,
     }
@@ -866,8 +903,10 @@ def init(ctx: Ctx, *, reset: bool = False) -> dict[str, Any]:
 
 
 def asset_info(ctx: Ctx, asset_id: str) -> dict[str, Any]:
+    """一行要用的素材信息。地毯素材（rug.RUG_STATUS）：图（缩略图、尺寸、下载图案）是它自己的 2:3 画布，方向和它的原图是同一个；
+    模型、出图方式沿用原图（source_id），选中人 / 选中时间是地毯选中的那一次（rug_items）。"""
     row = ctx.db.q1(
-        "SELECT a.asset_id, a.variant_id, a.model, a.slot_id, a.path, a.thumb_path, a.width, a.height,"
+        "SELECT a.asset_id, a.status, a.variant_id, a.model, a.slot_id, a.path, a.thumb_path, a.width, a.height,"
         " a.updated_at, v.axis, v.plan_json, v.batch_id, v.family_id, v.family_version,"
         " f.seed_id, s.original_path FROM assets a"
         " LEFT JOIN variants v ON v.variant_id = a.variant_id"
@@ -879,6 +918,8 @@ def asset_info(ctx: Ctx, asset_id: str) -> dict[str, Any]:
     if not row:
         raise KeyError(f"没有素材 {asset_id}")
     info = dict(row)
+    if info["status"] == rug.RUG_STATUS:
+        return _rug_info(ctx, info)
     review = ctx.db.q1(
         "SELECT decided_by, decided_at, payload_json FROM reviews"
         " WHERE subject_type = 'asset_selection' AND subject_id = ? AND decision = 'approved'"
@@ -886,6 +927,21 @@ def asset_info(ctx: Ctx, asset_id: str) -> dict[str, Any]:
         (asset_id,),
     )
     info["review"] = dict(review) if review else {}
+    return info
+
+
+def _rug_info(ctx: Ctx, info: dict[str, Any]) -> dict[str, Any]:
+    """地毯素材那一行：原图（rug_items 里扩出它的那张，没记的按 slot_id「rug@原图」认）的模型、出图方式，地毯选中的人和时刻。"""
+    source = rug.source_of(ctx, info["asset_id"]) or info["slot_id"].removeprefix(rug.SLOT_PREFIX)
+    original = ctx.db.q1("SELECT model, slot_id FROM assets WHERE asset_id = ?", (source,))
+    if original:
+        info.update(model=original["model"], slot_id=original["slot_id"])
+    item = rug.item(ctx, source) or {}
+    info["source_id"] = source
+    info["review"] = {
+        "decided_by": item.get("decided_by") or item.get("picked_by"),
+        "decided_at": item.get("decided_at") or item.get("picked_at"),
+    }
     return info
 
 
@@ -1137,7 +1193,7 @@ def _fields(
     """一行的字段，以及链接到期时间（没有链接时为 None）。空值不写，免得覆盖成空。"""
     plan = loads(asset["plan_json"], {}) or {}
     summary = direction_summary(plan, asset["axis"])
-    label = asset_label(asset["asset_id"], plan, asset["axis"])
+    label = _row_label(asset, plan)
     review = asset["review"]
     payload = loads(review.get("payload_json"), {}) or {}
     decided_by = str(review.get("decided_by") or "")
@@ -1180,6 +1236,8 @@ def _fields(
     # 新进表的款先标「待上架」，之后由人改（程序不再写这一列）
     if listing_enabled(ctx) and listing_ready(info):
         fields[LISTING_STATE_FIELD] = LISTING_PENDING
+    if category_ready(info):
+        fields[CATEGORY_FIELD] = category_of(ctx, asset["asset_id"])
     base = plan.get("base") if isinstance(plan.get("base"), dict) else {}
     # 二次大变化的「原图」放底图（换了主体的小变化图），其余放参考图
     seed_token = (
@@ -1193,6 +1251,12 @@ def _fields(
     if link:
         fields.update(link["fields"])
     return {k: v for k, v in fields.items() if v not in (None, "", [])}, link
+
+
+def _row_label(asset: dict[str, Any], plan: dict[str, Any]) -> str:
+    """「素材」那一格（asset_info 的一行）：「IMG…_方向短语」，地毯素材后面带「（地毯）」（同 labels.asset）。"""
+    label = asset_label(asset["asset_id"], plan, asset["axis"])
+    return label + rug.LABEL_SUFFIX if asset.get("status") == rug.RUG_STATUS else label
 
 
 def pattern_link(
@@ -1373,7 +1437,7 @@ def _refresh_links(
         if not table_registry.mine(row["asset_id"]):
             continue
         try:
-            label = asset_label_of(ctx, row["asset_id"])
+            label = labels.asset(ctx, row["asset_id"])
             link = pattern_link(ctx, info, row["asset_id"], row["path"], label)
         except _FAILURES as exc:
             errors.append(
@@ -1441,9 +1505,7 @@ def relabel_rows(
         out["rows"] += 1
         try:
             asset = asset_info(ctx, row["asset_id"])
-            label = asset_label(
-                asset["asset_id"], loads(asset["plan_json"], {}) or {}, asset["axis"]
-            )
+            label = _row_label(asset, loads(asset["plan_json"], {}) or {})
             fields: dict[str, Any] = {
                 "素材": label,
                 "缩略图": [
@@ -1517,6 +1579,7 @@ def _views_work(ctx: Ctx, info: dict[str, Any]) -> bool:
             or int(info.get("views_layout") or 0) < LAYOUT_VERSION
             or (confirm_on and not info.get("views_sorted"))
             or (_temu_on(ctx, info) and not info.get("views_temu"))
+            or (rug.enabled(ctx) and not category_views_ready(info))
         )
         and int(info.get("views_attempts") or 0) < MAX_ATTEMPTS
     )
@@ -1545,20 +1608,23 @@ def _note_failure(
 
 def _read_listing_cells(api: feishu.Client, info: dict[str, Any]) -> dict[str, Any]:
     """「选中的款」每一行的上架状态：{record_id: 原样的格子值（没填为 None）}。"""
+    return _read_cells(api, info, LISTING_STATE_FIELD)
+
+
+def _read_cells(api: feishu.Client, info: dict[str, Any], name: str) -> dict[str, Any]:
+    """「选中的款」每一行这一列的格子：{record_id: 原样的格子值（没填为 None）}。"""
     cells: dict[str, Any] = {}
     token: str | None = None
     while True:
         params: dict[str, Any] = {
             "page_size": 500,
-            "field_names": dumps([LISTING_STATE_FIELD]),
+            "field_names": dumps([name]),
         }
         if token:
             params["page_token"] = token
         data = api.call("GET", _records_path(info), params=params)
         for item in data.get("items") or []:
-            cells[item["record_id"]] = (item.get("fields") or {}).get(
-                LISTING_STATE_FIELD
-            )
+            cells[item["record_id"]] = (item.get("fields") or {}).get(name)
         token = data.get("page_token")
         if not data.get("has_more") or not token:
             return cells
@@ -1606,6 +1672,66 @@ def _ensure_listing(
     return out
 
 
+def _category_work(ctx: Ctx, info: dict[str, Any]) -> bool:
+    """开着地毯、这一份「选中的款」还没补「品类」列或旧行还没补品类（失败满上限的不再试）。"""
+    if not rug.enabled(ctx) or int(info.get("category_attempts") or 0) >= MAX_ATTEMPTS:
+        return False
+    return not category_ready(info) or not info.get("category_backfilled")
+
+
+def _ensure_category(
+    ctx: Ctx, api: feishu.Client, info: dict[str, Any], errors: list[dict[str, str]]
+) -> dict[str, Any]:
+    """补「品类」列（ensure_fields；从模板复制来的表已经有这一列，只记下），再把这一份已有的行一次性补上品类（只改空的格子，
+    按这一行的素材：地毯素材写「地毯」，其余「毛毯」；人加的行不管）。调用方在 books.scoped 里调。"""
+    if not _category_work(ctx, info):
+        return {}
+    out: dict[str, Any] = {}
+    try:
+        out["fields_added"] = ensure_fields(ctx, api, info, CATEGORY_FIELDS)
+        if not info.get("category_backfilled"):
+            assets = {
+                r["record_id"]: r["asset_id"]
+                for r in ctx.db.q("SELECT asset_id, record_id FROM table_rows WHERE record_id IS NOT NULL")
+                if table_registry.mine(r["asset_id"])
+            }
+            rugs = rug.rug_assets(ctx, assets.values())
+            empty = [r for r, cell in _read_cells(api, info, CATEGORY_FIELD).items() if not cell and r in assets]
+            for i in range(0, len(empty), _BATCH):
+                api.call(
+                    "POST",
+                    _records_path(info) + "/batch_update",
+                    params={"user_id_type": "open_id"},
+                    json={
+                        "records": [
+                            {
+                                "record_id": r,
+                                "fields": {
+                                    CATEGORY_FIELD: stores.CATEGORY_LABELS[
+                                        stores.CATEGORY_RUG if assets[r] in rugs else stores.CATEGORY_BLANKET
+                                    ]
+                                },
+                            }
+                            for r in empty[i : i + _BATCH]
+                        ]
+                    },
+                )
+                lease.take(ctx, LEASE_KEY, LEASE_SECONDS)
+            info["category_backfilled"] = True
+            info.pop("category_error", None)
+            info["category_attempts"] = 0
+            _save_base(ctx, info)
+            out["backfilled"] = len(empty)
+            with ctx.db.tx() as conn:
+                log_event(
+                    conn, "table", "category_backfilled", {"table_id": info.get("table_id"), "rows": len(empty)}
+                )
+    except _FAILURES as exc:
+        _note_failure(ctx, info, "category", exc, errors)
+        out["error"] = info["category_error"]
+    return out
+
+
 def selected_layout(temu_on: bool) -> Any:
     """「选中的款」四个表格视图的列先后（开着 Temu 自动上架时上架几列也排到前面），「排序」藏起来。"""
     from . import views
@@ -1614,7 +1740,7 @@ def selected_layout(temu_on: bool) -> Any:
         front=SELECTED_FRONT + (TEMU_FRONT if temu_on else ()),
         known=frozenset(
             {
-                *(f["field_name"] for f in FIELDS + LISTING_FIELDS + DOWNLOAD_FIELDS),
+                *(f["field_name"] for f in FIELDS + LISTING_FIELDS + DOWNLOAD_FIELDS + CATEGORY_FIELDS),
                 OLD_PATTERN_FIELD,
                 *TEMU_FIELD_NAMES,
                 *TEMU_PIPELINE_FIELD_NAMES,
@@ -1622,6 +1748,55 @@ def selected_layout(temu_on: bool) -> Any:
         ),
         hidden=(DOWNLOAD_ORDER_FIELD,),
     )
+
+
+def _grids(ids: dict[str, str]) -> tuple[str, ...]:
+    """要摆列的表格视图：四个状态视图，加上已经建了的「毛毯」「地毯」。"""
+    return tuple(ids[key] for key in SELECTED_GRIDS) + tuple(ids[key] for key in CATEGORY_VIEWS if ids.get(key))
+
+
+def ensure_category_views(
+    api: feishu.Client,
+    info: dict[str, Any],
+    *,
+    all_view: str,
+    order_field: str | None,
+    resort: bool = True,
+) -> dict[str, str]:
+    """「选中的款」（每天的、旧表格的，或模板表）的「毛毯」「地毯」两个表格视图（视图版本 3）：表里还没有「品类」列先补上
+    （模板表也走这里），列缺选项补上；按名字认已有的、没有就在最后建，筛选写成「品类 是 毛毯 / 地毯」；新建的列照「全部」
+    （all_view 现在看得见的列和先后），给了 order_field 时新建的按它升序排（resort 时都重设）。返回 {blanket, rug}。
+    不存表格信息（调用方存）。"""
+    from . import views  # 视图模块依赖本模块，放到用时再导入
+
+    table_id = info["table_id"]
+    fields = views.list_fields(api, info, table_id)
+    path = f"/bitable/v1/apps/{table_registry.app_for(info, table_id)}/tables/{table_id}/fields"
+    if not any(f.get("field_name") == CATEGORY_FIELD for f in fields):
+        api.call("POST", path, json=CATEGORY_FIELDS[0])
+        fields = views.list_fields(api, info, table_id)
+    elif add_options(api, info, CATEGORY_FIELDS):
+        fields = views.list_fields(api, info, table_id)
+    field = views._field(fields, CATEGORY_FIELD)
+    existing = views.list_views(api, info, table_id)
+    columns: list[str] | None = None
+    out: dict[str, str] = {}
+    for key, category in CATEGORY_VIEWS.items():
+        name = stores.CATEGORY_LABELS[category]
+        view_id = views._named(existing, "grid", name, skip=all_view)
+        created = view_id is None
+        if view_id is None:
+            view_id = views._create(api, info, table_id, name, "grid")
+        views._patch(api, info, table_id, view_id, filter_info=views.is_option(field, name))
+        if created:
+            if columns is None:
+                columns = views.visible_fields(api, info, table_id, all_view)
+            if columns:
+                views.set_visible_fields(api, info, table_id, view_id, columns)
+        if order_field and (resort or created):
+            views.set_sort(api, info, table_id, view_id, order_field)
+        out[key] = view_id
+    return out
 
 
 def build_selected_views(
@@ -1634,14 +1809,15 @@ def build_selected_views(
     resort: bool = True,
 ) -> dict[str, str]:
     """「选中的款」（旧表格的、每天的，或模板表）建默认视图、或从之前那一套就地升级（views.ensure_selected_views）：先给
-    「上架状态」补齐五个选项（「上架中」视图的筛选要用到这个选项），返回五个视图的 id。不存表格信息（调用方存）。"""
+    「上架状态」补齐五个选项（「上架中」视图的筛选要用到这个选项），返回五个视图的 id；开着地毯时再建「毛毯」「地毯」
+    （ensure_category_views，视图版本 3），一共七个。不存表格信息（调用方存）。"""
     from . import temu, views  # 都依赖本模块，放到用时再导入
 
     added = add_options(api, info, [listing_state_spec(temu.enabled(ctx))])
     if added:
         with ctx.db.tx() as conn:
             log_event(conn, "table", "table_options_added", added)
-    return views.ensure_selected_views(
+    ids = views.ensure_selected_views(
         api,
         info,
         state_field=LISTING_STATE_FIELD,
@@ -1652,14 +1828,20 @@ def build_selected_views(
         order_field=order_field,
         resort=resort,
     )
+    if rug.enabled(ctx):
+        ids.update(
+            ensure_category_views(api, info, all_view=ids["all"], order_field=order_field, resort=resort)
+        )
+    return ids
 
 
 def _ensure_views(
     ctx: Ctx, api: feishu.Client, info: dict[str, Any], errors: list[dict[str, str]]
 ) -> dict[str, Any]:
-    """「选中的款」的默认视图：全部（第一个）/ 看图 / 待上架 / 上架中 / 已上架，建一次，id 记在表格信息的 views；之前那一套
-    （views_version 没到 SELECTED_VIEWS_VERSION）就地改一次（build_selected_views）。四个表格视图的列按 SELECTED_FRONT 摆，
-    开着下载确认时五个视图按「排序」排；已经是这一套的只摆列、补排序。"""
+    """「选中的款」的默认视图：全部（第一个）/ 看图 / 待上架 / 上架中 / 已上架（开着地毯时再加「毛毯」「地毯」），建一次，
+    id 记在表格信息的 views；之前那一套（views_version 没到 SELECTED_VIEWS_VERSION）就地改一次（build_selected_views）。
+    表格视图的列按 SELECTED_FRONT 摆，开着下载确认时各视图按「排序」排；已经是这一套的只摆列、补排序；地毯关着时升到
+    版本 3 的表打开地毯后只补「毛毯」「地毯」两个（ensure_category_views）。"""
     from . import downloads, views
 
     if not _views_work(ctx, info):
@@ -1670,17 +1852,17 @@ def _ensure_views(
     ids = info.get("views")
     try:
         if ids and int(info.get("views_version") or 0) >= SELECTED_VIEWS_VERSION:
-            views.apply_layout(
-                api,
-                info,
-                info["table_id"],
-                layout,
-                grids=tuple(ids[key] for key in SELECTED_GRIDS),
-            )
+            event = "table_views_arranged"
+            if rug.enabled(ctx) and not category_views_ready(info):
+                ids = {
+                    **ids,
+                    **ensure_category_views(api, info, all_view=ids["all"], order_field=order, resort=False),
+                }
+                event = "table_views_upgraded"
+            views.apply_layout(api, info, info["table_id"], layout, grids=_grids(ids))
             if order and not info.get("views_sorted"):
                 for view_id in ids.values():
                     views.set_sort(api, info, info["table_id"], view_id, order)
-            event = "table_views_arranged"
         else:
             event = "table_views_upgraded" if ids else "table_views_created"
             ids = build_selected_views(
@@ -1785,6 +1967,10 @@ def _sync_scope(
     temu_columns = temu.ensure_columns(ctx, api, info, errors)
     if temu_columns:
         part["temu_columns"] = temu_columns
+    # 「品类」列（开着地毯时）：也在默认视图之前，「毛毯」「地毯」两个视图按它筛；新进表的行写品类
+    category_out = _ensure_category(ctx, api, info, errors)
+    if category_out:
+        part["category"] = category_out
     views_out = _ensure_views(ctx, api, info, errors)
     if views_out:
         part["views"] = views_out
@@ -1844,13 +2030,19 @@ def sync(ctx: Ctx, *, retry: bool = False) -> dict[str, Any]:
             info.get("listing_attempts")
             or info.get("views_attempts")
             or info.get("pattern_attempts")
+            or info.get("category_attempts")
         ):
             info["listing_attempts"] = info["views_attempts"] = info[
                 "pattern_attempts"
-            ] = 0
+            ] = info["category_attempts"] = 0
             _save_base(ctx, info)
         downloads.reset_attempts(ctx)
         books.reset_attempts(ctx)
+        # 各天「选中的款」补「品类」的失败次数（books.reset_attempts 只管视图、上架状态、下载图案）
+        for day in books.days(ctx):
+            if day.get("category_attempts"):
+                day["category_attempts"] = 0
+                books.save_day(ctx, day)
     if not lease.take(ctx, LEASE_KEY, LEASE_SECONDS):
         return {"skipped": True, "reason": "另一个同步进程正在运行"}
     errors: list[dict[str, str]] = []
@@ -2035,6 +2227,7 @@ def _has_work(ctx: Ctx) -> bool:
         if (
             _pattern_work(scope)
             or _listing_work(ctx, scope)
+            or _category_work(ctx, scope)
             or _views_work(ctx, scope)
             or downloads.has_work(ctx, scope, memo=memo)
             or temu.has_table_work(ctx, scope, memo=memo)
@@ -2160,6 +2353,12 @@ def status(ctx: Ctx) -> dict[str, Any]:
             "ids": info.get("views"),
             "version": info.get("views_version"),
             "error": info.get("views_error"),
+        },
+        "category": {
+            "enabled": rug.enabled(ctx),
+            "ready": category_ready(info),
+            "backfilled": bool(info.get("category_backfilled")),
+            "error": info.get("category_error"),
         },
         "downloads": downloads.status(ctx),
         "temu": {"ready": temu.ready(info), "enabled": temu.enabled(ctx)},

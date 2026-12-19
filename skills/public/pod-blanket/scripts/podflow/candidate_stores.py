@@ -26,6 +26,9 @@
 - 「2D 标签」（label2d.py，2026-11-10）：定为选中、给已选中的款新勾店铺时，_apply 在交套图之前回读原图行那一格记下
   （_label_choices → label2d.remember）；套图行上的勾不算。它不算店铺勾：只勾它不选中，但按钮行上勾它算点了按钮，
   cleared 也一起清掉。
+- 地毯候选表（2026-12-18，rug_tables.py）：这里只放毛毯店的列；地毯表的勾也记在 store_tick_pending（table_id 是地毯表），
+  到点时 process_pending 交给 rug_tables.settle_pending，forget_pending 按表删；取消勾去店的规则（release_store）两边共用；
+  巡检 poll 顺带回读地毯表（rug_tables.poll_ticks）。
 """
 
 from __future__ import annotations
@@ -192,18 +195,26 @@ def sync_columns(
 
 
 def layout(
-    ctx: Ctx, table_id: str, base: Any, *, check_field: str, beside: tuple[str, ...] = ()
+    ctx: Ctx,
+    table_id: str,
+    base: Any,
+    *,
+    check_field: str,
+    beside: tuple[str, ...] = (),
+    columns: list[str] | None = None,
+    code_column: bool | None = None,
 ) -> Any:
     """这张表默认视图的列先后：有店铺列时店铺列和「货号」排在缩略图后面，「选中」藏起来；三个画册的卡片放店铺列
     （画册「全部画册」「已选中」再放「货号」）；每家店一个画册「N店已选」（stores，卡片是这家店的勾和 beside）；公式列
     「算已选」也看店铺列的勾（picks）。beside 是紧跟店铺列的列（「2D 标签」：和店铺一起勾），每个画册的卡片上都放，
-    不进 picks。"""
+    不进 picks。columns / code_column：地毯候选表（rug_tables）给自己的店铺列和有没有「货号」，缺省看这张毛毯表。"""
     from . import views  # 同上
 
-    cols = present(ctx, table_id)
+    cols = present(ctx, table_id) if columns is None else list(columns)
     if not cols:
         return base
-    code = (CODE_FIELD,) if has_code_column(ctx, table_id) else ()
+    has_code = has_code_column(ctx, table_id) if code_column is None else code_column
+    code = (CODE_FIELD,) if has_code else ()
     front = tuple(n for n in base.front if n != check_field and n not in beside)
 
     def cards(names: tuple[str, ...] | None) -> tuple[str, ...]:
@@ -616,6 +627,10 @@ def _apply(
     if lease.take(ctx, feishu_table.LEASE_KEY, feishu_table.LEASE_SECONDS):
         try:
             out["cells"] = sync_cells(ctx, api, info, errors)
+            # 有地毯表的任务：地毯表的「毛毯已选」跟着刷新（没有地毯表时什么都不写）
+            from . import rug_tables  # 地毯表依赖本模块，用时再导入
+
+            rug_tables.sync_mirrors(ctx, api, info, errors)
         finally:
             lease.drop(ctx, feishu_table.LEASE_KEY)
     else:
@@ -818,8 +833,9 @@ def has_pending(ctx: Ctx) -> bool:
     return bool(ctx.db.scalar("SELECT COUNT(*) FROM store_tick_pending"))
 
 
-def forget_pending(ctx: Ctx, asset_ids: list[str]) -> int:
-    """这几款已经定了（犹豫期里点了「选款完成」）：撤销窗口里的记录删掉，到点不再处理。返回删了几条。"""
+def forget_pending(ctx: Ctx, asset_ids: list[str], *, table_id: str) -> int:
+    """这几款在这张表上已经定了（犹豫期里点了「选款完成」）：这张表撤销窗口里的记录删掉，到点不再处理；另一张表
+    （同一张原图的毛毯 / 地毯候选表）的犹豫期勾不动。返回删了几条。"""
     ids = sorted(set(asset_ids))
     if not ids:
         return 0
@@ -828,7 +844,8 @@ def forget_pending(ctx: Ctx, asset_ids: list[str]) -> int:
         for i in range(0, len(ids), 500):
             chunk = ids[i : i + 500]
             cur = conn.execute(
-                f"DELETE FROM store_tick_pending WHERE asset_id IN ({','.join('?' * len(chunk))})", tuple(chunk)
+                f"DELETE FROM store_tick_pending WHERE table_id = ? AND asset_id IN ({','.join('?' * len(chunk))})",
+                (table_id, *chunk),
             )
             removed += max(0, int(getattr(cur, "rowcount", 0) or 0))
     return removed
@@ -846,7 +863,10 @@ def kick_ticks(ctx: Ctx) -> dict[str, Any] | None:
 
 
 def process_pending(ctx: Ctx) -> dict[str, Any]:
-    """到点的勾：回读仍勾着（还勾着开着全自动的店）就定为选中、处理；取消了的丢掉（记一条轨迹）。"""
+    """到点的勾：回读仍勾着（还勾着开着全自动的店）就定为选中、处理；取消了的丢掉（记一条轨迹）。地毯候选表上的勾
+    交给 rug_tables.settle_pending（仍勾着的交扩图）。"""
+    from . import rug_tables  # 地毯表依赖本模块，用时再导入
+
     rows = [dict(r) for r in ctx.db.q("SELECT * FROM store_tick_pending WHERE due_at <= ? ORDER BY due_at", (now_iso(),))]
     out: dict[str, Any] = {"due": len(rows), "selected": [], "withdrawn": [], "errors": []}
     if not rows:
@@ -864,6 +884,11 @@ def process_pending(ctx: Ctx) -> dict[str, Any]:
             except _FAILURES as exc:
                 out["errors"].append({"table_id": table_id, "error": f"{type(exc).__name__}: {exc}"[:300]})
                 _bump_pending(ctx, items, str(exc))
+                continue
+            if rug_tables.is_table(ctx, table_id):
+                part = rug_tables.settle_pending(ctx, api, info, table_id, items, seen)
+                for key in ("selected", "withdrawn", "errors"):
+                    out[key] += part[key]
                 continue
             targets = [{"asset_id": r["asset_id"], "record_id": r["record_id"], "row": "pending"} for r in items]
             by = {r["asset_id"]: r.get("ticked_by") or "feishu:选款表" for r in items}
@@ -1013,6 +1038,23 @@ def _cancel_remote(ctx: Ctx, listing: dict[str, Any], *, by: str) -> bool:
     return mooya_listing.cancel(ctx, listing, by=by)
 
 
+def release_store(ctx: Ctx, asset_id: str, listing: dict[str, Any], *, by: str) -> list[str] | None:
+    """人在候选表取消了这一款（asset_id，地毯款是地毯素材）这家店的勾：还没开始建箱就去掉（排队中、已经交给 mooya 的
+    先在 mooya 取消），返回去掉了的店铺 key（货号不回收）；已经建箱 / 上了、或 mooya 那边取消不了，返回 None（调用方把勾
+    写回去、写备注）。毛毯候选表和地毯候选表共用这一条规则。"""
+    if listing["state"] in stores.UNSTARTED and _cancel_remote(ctx, listing, by=by):
+        return stores.remove(
+            ctx,
+            asset_id,
+            [listing["store_key"]],
+            by=by,
+            source="table",
+            reason="候选表里取消了店铺勾",
+            allow_queued=True,
+        )
+    return None
+
+
 def _append_note(fields: dict[str, Any], text: str) -> str:
     """备注原来的内容后面接上这一句（已经写过就不再接）。"""
     from .candidates import NOTE_FIELD
@@ -1069,16 +1111,8 @@ def _unticks(
             if not got.get("by"):
                 heal.add(row["record_id"])
                 continue
-            if listing["state"] in stores.UNSTARTED and _cancel_remote(ctx, listing, by=got["by"]):
-                removed = stores.remove(
-                    ctx,
-                    row["asset_id"],
-                    [store_.key],
-                    by=got["by"],
-                    source="table",
-                    reason="候选表里取消了店铺勾",
-                    allow_queued=True,
-                )
+            removed = release_store(ctx, row["asset_id"], listing, by=got["by"])
+            if removed is not None:
                 if removed:
                     out["removed"].setdefault(row["asset_id"], []).extend(removed)
                     by_asset[row["asset_id"]] = got["by"]
@@ -1531,6 +1565,10 @@ def poll(ctx: Ctx) -> dict[str, Any] | None:
             )
             if edits:
                 out["edits"] = out.get("edits", 0) + len(edits)
+        # 地毯候选表（rug_tables）：漏掉的勾、取消的勾照样补上（没有地毯表时什么都不读）
+        from . import rug_tables  # 地毯表依赖本模块，用时再导入
+
+        rug_tables.poll_ticks(ctx, api, info, out)
     if out.get("unticked"):
         _after_unticks(ctx, out["unticked"])
     return out

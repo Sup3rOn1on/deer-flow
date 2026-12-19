@@ -20,7 +20,10 @@
   （``pod_restore`` → ``shelf restore``，带 ``back=shelf`` 时调出后回到历史任务卡）和「继续裂变」表单（引擎自动调出）。
 - 选款表（飞书多维表格，引擎同步）建好后，工作台固定按钮里多一个「选款表」、已选款卡（``podctl ui gallery``）底部多一个
   「打开选款表」，都是带 ``url`` 的链接按钮（不走回调，``_table_link`` 只认 https）。链接按看这张卡的人给（2026-11-06：
-  这周他最近一次上传那天的候选表），所以生成这两张卡时把点的人交给引擎（``--viewer feishu:<open_id>``）。
+  这周他最近一次上传那天的候选表），所以生成这两张卡时把点的人交给引擎（``--viewer feishu:<open_id>``）。那个任务有地毯
+  候选表时引擎多给 ``rug_table_url``，画成「毛毯选款表」「地毯选款表」两个按钮（2026-12-18，pod-rug）。
+- 地毯候选表（2026-12-18，pod-rug）：任务列表 / 任务明细卡上没有地毯候选表的任务有「加地毯表」（``pod_rug_add`` →
+  ``table rug-add``，带 ``family`` 时回任务明细卡），按钮和「毛毯候选表」「地毯候选表」两条链接都由引擎给。
 - 待审项可以带意见表单（选款的「修改」）：表单容器提交时回调带 form_value，意见原样交给 ``review decide --note``；
   也可以带跳转按钮（links，如裂变方向的「去挑选」），参数原样回传。
 - 工作台「销量」（``pod_sales`` → ``podctl ui sales --date=昨天``，2026-11-13）：昨天各店件数、总销量、动销款、销量排名，
@@ -92,6 +95,7 @@ POD_CARD_ACTIONS = frozenset(
         "pod_shelf",
         "pod_archive",
         "pod_restore",
+        "pod_rug_add",
     }
 )
 POD_TASK_PAGE_SIZE = 4
@@ -247,6 +251,15 @@ def _table_link(url: Any, label: str, *, kind: str = "default") -> dict[str, Any
     return None
 
 
+def _selection_links(view: dict[str, Any], *, prefix: str = "", kind: str = "default") -> list[dict[str, Any] | None]:
+    """「选款表」链接按钮：引擎给了地毯候选表的链接（rug_table_url）时是「毛毯选款表」「地毯选款表」两个，否则照旧一个
+    「选款表」；prefix 加在前面（已选款卡是「打开…」）。"""
+    rug = _table_link(view.get("rug_table_url"), f"{prefix}地毯选款表", kind=kind)
+    if rug is None:
+        return [_table_link(view.get("table_url"), f"{prefix}选款表", kind=kind)]
+    return [_table_link(view.get("table_url"), f"{prefix}毛毯选款表", kind=kind), rug]
+
+
 def _button_rows(buttons: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [{"tag": "action", "actions": buttons[i : i + _BUTTONS_PER_ROW]} for i in range(0, len(buttons), _BUTTONS_PER_ROW)]
 
@@ -324,7 +337,7 @@ def build_pod_dashboard_card(view: dict[str, Any], *, notice: str | None = None)
         _button("恢复" if paused else "暂停", _value("pod_resume" if paused else "pod_pause"), kind="primary" if paused else "danger"),
         _button("最近动态", _value("pod_timeline")),
         _button("已选款", _value("pod_gallery")),
-        _table_link(view.get("table_url"), "选款表"),
+        *_selection_links(view),
         _button("日报", _value("pod_daily")),
         _button("销量", _value("pod_sales")),
         _button("排队", _value("pod_queue")),
@@ -457,10 +470,8 @@ def build_pod_gallery_card(page: dict[str, Any], image_keys: dict[str, str], *, 
         elements.extend(_media_block(text, images))
         elements.extend(_button_rows([_button("发原图", _value("pod_send_originals", asset_id=item["asset_id"], offset=offset, batch=batch), kind="primary")]))
     nav = []
-    # 选款表（飞书多维表格）建好后可以直接打开：每张选中的款、方向、原图和原图下载链接
-    table = _table_link(page.get("table_url"), "打开选款表", kind="primary")
-    if table:
-        nav.append(table)
+    # 选款表（飞书多维表格）建好后可以直接打开：每张选中的款、方向、原图和原图下载链接（有地毯候选表时毛毯、地毯两个）
+    nav += [b for b in _selection_links(page, prefix="打开", kind="primary") if b]
     if offset > 0:
         nav.append(_button("上一页", _value("pod_gallery", offset=max(0, offset - limit), batch=batch)))
     if offset + limit < total:
@@ -1412,6 +1423,35 @@ class PodCardsMixin:
             return await self._pod_tasks_card(notice=notice)
 
         return self._pod_async(ctx, f"正在调出 {seed}", render)
+
+    def _card_action_pod_rug_add(self, ctx) -> dict[str, Any]:
+        """「加地毯表」：引擎记下这个任务要地毯候选表、拉起表格同步去建（毛毯候选表那个家）；带 family 时（任务明细卡上点的）
+        回任务明细卡，其余回任务列表。"""
+        seed = _seed_id(ctx.value.get("seed"))
+        if seed is None:
+            return {"toast": _toast("error", "无效的任务编号")}
+        family = ctx.value.get("family")
+        family = family if isinstance(family, str) and _FAMILY_RE.match(family) else None
+        args = ["table", "rug-add", "--seed", seed, "--by", self._pod_by(ctx)]
+
+        async def render() -> dict[str, Any]:
+            try:
+                result = await self._pod().run(*args)
+                if result.get("table_id"):
+                    notice = f"**{seed}** 已经有地毯候选表"
+                else:
+                    notice = f"已给 **{seed}** 加地毯候选表：表格同步马上建好，建在毛毯候选表旁边"
+                    if result.get("waiting"):
+                        notice += f"（{result['waiting']}）"
+            except PodctlError as exc:
+                notice = f"**{seed} 没有加上地毯表**：{exc}"
+            if family:
+                card = await self._pod_history_card(family)
+                card["elements"].insert(0, _markdown(notice))
+                return card
+            return await self._pod_tasks_card(notice=notice)
+
+        return self._pod_async(ctx, f"正在给 {seed} 加地毯表", render)
 
     def _card_action_pod_worker(self, ctx) -> dict[str, Any]:
         return self._pod_background(ctx, "正在提交出图", "worker", "--detach", "--source", "feishu", "--notify")

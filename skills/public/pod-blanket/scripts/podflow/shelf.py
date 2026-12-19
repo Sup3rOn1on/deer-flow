@@ -17,6 +17,10 @@
 - 候选表在飞书里的位置由表格同步按 folder_state 挪（candidates._sync_shelf）：归档 → 「已归档」文件夹（每周表格里是上传人
   文件夹旁边他自己的「张三 10-26 已归档」，认不出人的进那一天的「10-26 已归档」），调出 → 根目录（每周表格里是他的文件夹）；
   只在状态变化的那一刻挪一次，人手动拖过的不再拖回去。
+- 地毯（2026-12-18，feature-plans/pod-rug）：地毯候选表跟着任务一起挪（rug_tables._sync_shelf，挪表状态记在
+  rug_tables.folder_*）；地毯表里还在犹豫期的勾、还在扩图的地毯（任务视图的 rug_ticks / rug_canvas_active）挡归档，
+  扩图在途的已归档任务自动调出；地毯素材是「选中的款」，照样要上架完（_listing_facts 按素材算，本来就带着它），
+  只选了地毯的任务也算选中过（rug_approved）。
 """
 
 from __future__ import annotations
@@ -260,6 +264,16 @@ def _running_for(
     ]
 
 
+def _rug_text(counts: dict[str, Any]) -> str | None:
+    """地毯候选表里还在做的事（挡归档）：犹豫期里的勾、还在扩图的地毯；没有为 None。"""
+    parts = []
+    if counts.get("rug_ticks"):
+        parts.append(f"地毯候选表里还有 {counts['rug_ticks']} 张图的勾在犹豫期里")
+    if counts.get("rug_canvas_active"):
+        parts.append(f"还有 {counts['rug_canvas_active']} 张地毯在扩图")
+    return "；".join(parts) or None
+
+
 def blockers(task: dict[str, Any], running: list[dict[str, Any]]) -> list[str]:
     """挡着手动归档的事（空 = 能归档）。待选不在这里：加 force 可以清出。"""
     from . import bg  # 后台任务模块依赖通知，放到用时再导入
@@ -277,6 +291,9 @@ def blockers(task: dict[str, Any], running: list[dict[str, Any]]) -> list[str]:
     counts = task.get("counts") or {}
     if counts.get("scenes_active"):
         out.append(_scenes_text(counts, manual=True))
+    rug = _rug_text(counts)
+    if rug:
+        out.append(rug)
     for t in _running_for(task, running):
         out.append(
             f"后台正在{bg.KIND_LABELS.get(t['kind'], t['kind'])}（{t['task_id']}）"
@@ -295,6 +312,8 @@ def activity(task: dict[str, Any], running: list[dict[str, Any]]) -> str | None:
         return f"有 {counts['pending_selection']} 张新图进选款"
     if counts.get("scenes_active"):
         return f"有 {counts['scenes_active']} 款套图在出"
+    if counts.get("rug_canvas_active"):
+        return f"有 {counts['rug_canvas_active']} 张地毯在扩图"
     found = _running_for(task, running)
     if found:
         return f"后台正在{bg.KIND_LABELS.get(found[0]['kind'], found[0]['kind'])}"
@@ -321,8 +340,11 @@ def auto_block(
     fact = fact or {}
     if not (fact.get("accepted_at") or fact.get("decided_at")):
         return "还没选过款"
-    if not counts.get("approved"):
+    if not (counts.get("approved") or counts.get("rug_approved")):
         return "一款都没选中（要收起就手动归档）"
+    rug = _rug_text(counts)
+    if rug:
+        return rug
     listing = listing or {}
     if listing.get("approved") and listing.get("with_stores") == listing["approved"]:
         if not fact.get("accepted_at"):
@@ -734,6 +756,10 @@ def reset_folder_attempts(ctx: Ctx) -> None:
     with ctx.db.tx() as conn:
         conn.execute(
             "UPDATE seed_shelf SET folder_attempts = 0 WHERE folder_attempts > 0"
+        )
+        # 地毯候选表挪表失败的次数记在 rug_tables 上
+        conn.execute(
+            "UPDATE rug_tables SET folder_attempts = 0 WHERE folder_attempts > 0"
         )
 
 

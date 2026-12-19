@@ -37,6 +37,10 @@
 - 每日仪表盘（dashboard.py）：每天的文件夹里还放一个「MM-DD 仪表盘」（飞书原生仪表盘），这本周表格根目录多一个
   「仪表盘数据」文件夹放它要读的「看板数据」「看板构成」；都由 dashboard.py 建，这里只提供 ensure_day / book / _folder。
   建好后 grant_dashboards_read 给编辑者和阅读者「仅可阅读」（高级权限下不写的话只有可管理的人看得到）。
+- 地毯候选表（2026-12-18，rug_tables.py）：模板表格和周表格里第一次要用时补一张「地毯候选表模板」（RUG_TEMPLATE，从同一本的
+  「候选表模板」复制再改列，记在 meta 的 tables.rug / 周表格的 templates.rug），编辑者对它只读（同三张模板表）；地毯表照
+  候选表从它复制到毛毯表的那个家（copy_candidate kind=rug）。地毯开着时「候选表模板」带上镜像列和店铺键（prepare 里
+  rug_tables.mirror_templates）。
 """
 
 from __future__ import annotations
@@ -67,6 +71,8 @@ TEMPLATE_NAMES = {
     "listed": LISTED_TEMPLATE,
 }
 TEMPLATE_FOLDER = "模板"
+# 地毯候选表模板（rug_tables）：不在 TEMPLATE_NAMES 里（之前的模板表格、周表格没有它，第一次要用时才补），锁法同模板表
+RUG_TEMPLATE = "地毯候选表模板"
 DEFAULT_SINCE = "2026-10-26"
 WEEKDAYS = "一二三四五六日"
 # 建模板表格 / 周表格 / 天、锁模板、订阅事件失败后隔这么久再试（table sync --retry 马上试）
@@ -824,7 +830,7 @@ def lock_book_templates(ctx: Ctx, api: feishu.Client, found: dict[str, Any]) -> 
     可管理的人不受编辑者角色约束，仍能改「模板」文件夹。失败记在这本上，一小时后再试，不挡选款。"""
     app = found["app_token"]
     bid = found["book_id"]
-    template_names = set(TEMPLATE_NAMES.values())
+    template_names = {*TEMPLATE_NAMES.values(), RUG_TEMPLATE}
     was_on: bool | None = None
     try:
         was_on = _advanced(api, app)
@@ -888,10 +894,20 @@ def lock_book_templates(ctx: Ctx, api: feishu.Client, found: dict[str, Any]) -> 
     return {"locked": True, "book_id": bid}
 
 
+def lock_extra_template(api: feishu.Client, app: str, name: str) -> None:
+    """后来补进模板表格 / 周表格的模板表（「地毯候选表模板」）：开着高级权限时编辑者对它只读（已经是的不写）；还没开的
+    等 lock_template / lock_book_templates 一起锁。"""
+    if not _advanced(api, app):
+        return
+    role = _editor(api, app)
+    if ((role.get("table_rule_map") or {}).get(name) or {}).get("perm") != "read_only":
+        _put_editor_rules(api, app, role, {name: dict(READ_ONLY_RULE)})
+
+
 def grant_editor_edit(ctx: Ctx, api: feishu.Client, app: str, name: str) -> None:
     """编辑者对这张表可编辑。规则键是表名：候选表改名后要用新表名再补一次。
     高级权限还没开时先不动（lock_book_templates 会按当时的表一起补）。失败把表名记在这本周表格上，下一次同步再补。"""
-    if not name or name in TEMPLATE_NAMES.values() or book_of(ctx, app) is None:
+    if not name or name in (*TEMPLATE_NAMES.values(), RUG_TEMPLATE) or book_of(ctx, app) is None:
         return
     try:
         if not _advanced(api, app):
@@ -1087,6 +1103,11 @@ def ensure_book(
         feishu_table.move_table(api, info, templates[kind]["table_id"], folder)
     found["templates"] = templates
     save_book(ctx, found)
+    if templates["candidate"].get("rug_mirror"):
+        # 模板表格的「候选表模板」带着地毯镜像列（rug_tables）：这本里的那张也一样，之后升级时照这一套摆
+        from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+
+        rug_tables.mark_mirrored(ctx, templates["candidate"]["table_id"])
     subscribe(ctx, api, found)
     lock_book_templates(ctx, api, found)
     grant_share_edit(ctx, api, book(ctx, bid) or found)
@@ -1733,14 +1754,16 @@ def copy_candidate(
     tpl: dict[str, Any],
     name: str,
     seed_id: str | None = None,
+    *,
+    kind: str = "candidate",
 ) -> tuple[str, str]:
     """从周表格的「候选表模板」复制一张候选表（复制件落在「模板」文件夹里）、登记，挪进它在那一天的家（move_home：
     上传人的文件夹或当天文件夹；where 是续本里的家时进「（续）」那一层）；挪不成的记在那个家的 unmoved 上，下一次同步
     再挪（表已经能用）。编辑者对这张表可编辑（规则键是表名）。返回 (table_id, 表名)。那本写满了照原样抛 FeishuError
-    （code 是 BLOCK_LIMIT），调用方标满后换续本再来。"""
+    （code 是 BLOCK_LIMIT），调用方标满后换续本再来。地毯候选表也这样从「地毯候选表模板」复制（kind=rug）。"""
     app = where["app_token"]
     table_id, name = _copy_table(api, app, tpl["table_id"], name)
-    register(ctx, table_id, app, "candidate", where["day"])
+    register(ctx, table_id, app, kind, where["day"])
     grant_editor_edit(ctx, api, app, name)
     try:
         move_home(ctx, api, where["day"], table_id, seed_id)
@@ -1780,7 +1803,10 @@ def _move_unmoved(ctx: Ctx, api: feishu.Client, errors: list[dict[str, str]]) ->
 
 
 def _table_seed(ctx: Ctx, table_id: str) -> str | None:
+    """这张候选表（毛毯表，或地毯候选表）是哪个任务的。"""
     row = ctx.db.q1("SELECT seed_id FROM candidate_tables WHERE table_id = ?", (table_id,))
+    if not row:
+        row = ctx.db.q1("SELECT seed_id FROM rug_tables WHERE table_id = ?", (table_id,))
     return row["seed_id"] if row else None
 
 
@@ -2151,6 +2177,12 @@ def prepare(ctx: Ctx, api: feishu.Client, errors: list[dict[str, str]]) -> dict[
     upgraded = upgrade_candidate_templates(ctx, api, errors)
     if upgraded:
         out["candidate_templates"] = upgraded
+    # 地毯开着时「候选表模板」带上「地毯已选」「店铺键」（之后从它复制的毛毯表就带着，rug_tables）
+    from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+
+    mirrored = rug_tables.mirror_templates(ctx, api, errors)
+    if mirrored:
+        out["rug_mirror_templates"] = mirrored
     # 「选中的款模板」也一样（新的一天从它复制「选中的款」）
     selected = upgrade_selected_templates(ctx, api, errors)
     if selected:
@@ -2221,6 +2253,10 @@ def has_work(ctx: Ctx) -> bool:
     if not tpl.get("locked_at") and not failed_recently(tpl, "lock_failed_at"):
         return True
     if _candidate_templates(ctx):
+        return True
+    from . import rug_tables  # 地毯表依赖本模块，放到用时再导入
+
+    if rug_tables.mirror_templates_pending(ctx):
         return True
     if _selected_templates(ctx):
         return True

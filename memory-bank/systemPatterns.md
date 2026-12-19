@@ -1,5 +1,5 @@
 # System Patterns
-[Last Updated: 2026-12-08]
+[Last Updated: 2026-12-18]
 
 ## 1. 技术架构与运行拓扑
 
@@ -303,6 +303,11 @@
   - **六家店（2026-11-02 起四家，2026-11-13 起六家）：** 本机 `temu.stores` 顺序 s1（1店 毛毯pod，FLRP）/ s2（2店 毛毯POD2店，JUHP）/ s3（FLow）/ s4（Deer）/ s5（5店 毛毯POD 5店，WMT）/ s6（6店 毛毯POD 6店，LMT），全自动六家；前缀只能纯字母（mooya 领号规则），精作款那边可带店号开头（05MT / 06MT）；mooya 交套图客户端绑的租户（`ai_temu_deerflow`）要有同 key、同前缀、同店名（`label name` = mooya `column_label`）的店铺行，`mooya_listing.doctor_checks` 比对前缀与店名。同一家店在 mooya 另一个租户也配着时（1店 / 2店的精作款在 `ai_temu`，FLR / JUH）前缀必须不同：mooya 按租户续号、按租户查同店同货号，这里 `listed_rows` 以货号为主键。「已上架的款」店铺选项 = `listed_table.local_columns`（本机的店，总在）+ mooya 报的、不属于精作款客户端的店；精作款仍按客户端分（`crafted.is_crafted`），`crafted._store_views` 不把本机的店当精作款视图。周表格与锁住的模板表格里的「候选表模板」店铺列少了由 `books.upgrade_candidate_templates` 补（`_candidate_stores_behind`，先 `table_template._add_store_columns` 再重摆视图）。`listed_table.status.by_store` 键是「客户端/店铺」。加店后补齐看实际产物不看版本号：`books._candidate_behind` 在模板记下的店铺列（现在配着的）没有对应「N店已选」时也算没跟上（建画册超时后店铺列已记上，2026-11-15 W46）；`candidates._views_pending` 在表的店铺列没有对应画册时挑出来走「只补画册、重摆」（`_store_boards_missing`，`candidate_stores.present_by_table` 一次读完）。
   - **精作款周表格（2026-10-31 起线上，`temu.listed.crafted`，`crafted.py`）：** `temu.listed.crafted.clients`（缺省 `[ai_temu]`）的行 `listed_table.place` 给 `crafted:<day>`（上架日期，定在 `crafted_places`），写进知识库「精作款」节点下周表格那一天的表；还有 record_id、没记过归属的行算没迁（照旧在「已上架的款」）。`_meta` / `_save_meta` 认 `crafted:` 键（存 `crafted_days`），`_places` 带上每天的表，写行、回读、视图、店铺选项同一套代码，店铺列按表分（`_columns_for`）：精作款只有精作款客户端的店，「已上架的款」不再有它们。模板 `crafted.template` 没锁上（`locked_at`）之前精作款的行不进 `_pending`；周表格是整本复制模板节点到「精作款」下面（`target_parent_token`），天表从那本的「精作款模板」复制再挪到根目录（`books.register(..., "crafted", day)`）。迁移 `crafted.migrate`：先 `read_back`，再 `batch_delete` 那边的行、清行号、记归属，旧表格那张只剩精作款且没人加行时整张删，删周表格那张的精作款店铺视图，按日期建好各天；拿表格同步租约 + `crafted.migrate` 租约（`read_due` 见到就先不回读）。
 - 批次指标：`qc_pass_candidate_rate`（`qc_pass` / `distinct` / `preview_ready` / `archived` ÷ 再加 `rejected` / `duplicate`）与 `cost_per_candidate`；P11 的 `variants[].assets[]` 带 `mode`。
+- 地毯契约（`podflow/rug.py` / `rug_tables.py` / `rug_canvas.py`，2026-12-18，`feature-plans/pod-rug`，开关 `rug.enabled`）：
+  - **地毯款 = 独立素材 R**：`assets.status='rug'`、`slot_id='rug@<原图 S>'`、`job_id` / `variant_id` 同 S、不设 `parent_asset_id`；在用 `human_decision='approved'`、撤掉 `rejected`（没有 reviews）。裂变侧 / 毛毯侧查询按状态白名单天然不含 R，其余带 `rug.NOT_RUG`；按选中的款走的下游（「选中的款」、套图、上架、交付包、查款、已上架的款）包含 R：`scenes.approved_assets` / `seed_counts` 缺省带 R，`rug_assets=False` 只要毛毯。给人看的称呼用 `labels.asset`（带「（地毯）」），`stages/plan.asset_label_of` 不带。
+  - **地毯结论只在 `rug_items`（按 S）**：decision 空 / approved / rejected，毛毯的 reviews 与 S 的 `human_decision` 一律不动；`rug_tables`（按任务）/ `rug_rows` / `rug_codes` / `category_mirrors`（两张表程序写的「地毯已选」「毛毯已选」）。清理（`purge_old`）先删飞书上的地毯表行，再删库里的 rug_* 与 R。
+  - **店铺品类**：`Store.category`（blanket 缺省 / rug），列名只在同一品类内唯一，`stores.column_stores(ctx)` 缺省只给毛毯店；`store_tick_pending` 按表，`candidate_stores.forget_pending(..., table_id=)` 必传。「N店已选」按隐藏公式列「店铺键」（`CONCATENATE(IF(AND(NOT(ISBLANK(选款结果)),N店列),"N店 ",""),…,镜像列)`）筛 `contains`（v3 读回 `intersects`，比较时当同一个）。
+  - **扩图后台** `rug_canvas.sync`（租约 `rug_canvases`，bg kind `rug`）：mooya `/outpaint` 401 / 403 全局退避 30 分钟；连不上 / 5xx / 429 / 超时不记次数、隔 10 分钟；其余 4xx、端点 502 + JSON `error`、回图不对记次数，满 `max_attempts` failed 进「POD 待办」；建 R 前再查 decision。`apply_stores(R)` = 定店 → 领号 → `pod_rug` 套图 → 自动确认（不跑毛毯图位校验）。人改地毯标题走 `title_sync.save_human_title`（不跑本机毛毯规则，原样交 mooya 复核）；本机上架引擎挡 R。
 
 ## 5. 模型与配置约定
 
@@ -453,6 +458,8 @@
 - 逐行处理时某个「前置」（建表、建文件夹）失败，要在这一轮里记住它：W47 写满后每轮 3,580 行各复制一次表，同步从 7 分钟拖到两个多小时，又反过来触发 token 过期。
 - 上游（mooya）已有同口径预检时，本机别再拦一遍：本机数据是某一刻拉的快照，上游改过包（删重复图、换派生图）就旧了。2D 款与重复入图的款因此被本机图位核对挡了半个月（2026-11-30）。本机只等本机才知道的（货号、套图出完）。
 - 「在等」的状态必须有人看得见：只记在本轮 `out.waiting`、不写备注不提醒的拦截，150 单堆了一个月没人发现。要么写进上架备注，要么超时提醒（`listing_alerts` 没交出去一类）。
+- 几路并行改同一个引擎时，各路在隔离副本里核对的「谁包含谁」看不到别路对共享函数缺省值的改动：合并后按合并后的代码重核，别照搬单路结论（2026-12-18 地毯：下游那一路以为地毯款不进交付包，其实 `approved_assets` 已改成缺省带上）。
+- 外部接口的 502 要分清是网关回的（不是 JSON，暂时性，不记次数）还是端点自己判的失败（JSON `error`，记次数）；都当暂时性的话，一张永远失败的输入会一直重试、一直花钱（2026-12-18 地毯扩图）。
 
 ### 运维
 - 本机 `cp` / `mv` 是 `-i` 别名：脚本和非交互命令里一律 `command cp -f` / `command mv -f`，拷完 `cmp` 核对（2026-12-07 一次没覆盖上，前端按旧配置起成开发服务器）。

@@ -6,7 +6,7 @@ import datetime as dt
 from collections import Counter
 from typing import Any
 
-from . import budget, labels, state
+from . import budget, labels, rug, state
 from .context import Ctx
 from .stages.common import subject_label, task_label
 from .stages.feedback import batch_metrics
@@ -181,13 +181,13 @@ QC_REPORT_TOP = 8
 def qc_report(ctx: Ctx, days: int = 7) -> dict[str, Any]:
     """质检抽样报表（只读，`podctl report qc --days 7`）：最近几天出的图按方向类型分——抽中几张、没抽中几张、
     质检暂停 / 调用失败几张；抽中的里模型判定（只记不修时是 observed_decision）的分布、人工选中率、
-    fail 最多的检查项。看一两周误判率再决定要不要开自动修复。"""
+    fail 最多的检查项。看一两周误判率再决定要不要开自动修复。地毯素材（扩出来的画布，不过质检）不算。"""
     days = max(1, int(days))
     since = iso(utcnow() - dt.timedelta(days=days))
     rows = ctx.db.q(
         "SELECT a.asset_id, a.qc_json, a.human_decision, a.status, v.plan_json FROM assets a"
         " LEFT JOIN variants v ON v.variant_id = a.variant_id"
-        " WHERE a.created_at >= ? AND a.status NOT IN ('superseded', 'failed') ORDER BY a.asset_id",
+        f" WHERE a.created_at >= ? AND a.status NOT IN ('superseded', 'failed') AND {rug.NOT_RUG} ORDER BY a.asset_id",
         (since,),
     )
     by_kind: dict[str, dict[str, Any]] = {}

@@ -9,6 +9,9 @@
 已完成的任务可以接着策划新一轮。
 每个任务带归档信息（shelf.py）：summaries 默认只列没归档的，view="archived" 是历史任务（按归档时间从新到旧），
 query 按编号、名字、参考图描述搜。
+地毯（2026-12-18，feature-plans/pod-rug）：出图张数、选中 / 待选都只算裂变图（地毯素材 assets.status = 'rug' 不算）；
+有地毯表的任务另带 rug（rug_tables.seed_counts：地毯表建没建、待选 / 选中 / 没选中、在扩图、犹豫期里的勾）和
+counts 里的 rug_pending / rug_approved / rug_canvas_active / rug_ticks（任务列表写「地毯 选中 N」，归档按它挡）。
 数据用几条聚合查询一次查齐，不按方向逐条查库；飞书任务列表 / 任务明细卡与 POD 对话（podctl tasks）共用。
 """
 
@@ -24,6 +27,7 @@ from . import (
     listing,
     packages,
     report,
+    rug,
     scenes,
     shelf,
     state,
@@ -102,6 +106,8 @@ def _num(ident: str | None) -> int:
 
 
 def _snapshot(ctx: Ctx) -> dict[str, Any]:
+    from . import rug_tables  # 地毯表依赖候选表模块，放到用时再导入
+
     db = ctx.db
     running = bg.running(ctx)
     worker = state.worker_status(db)
@@ -119,9 +125,11 @@ def _snapshot(ctx: Ctx) -> dict[str, Any]:
     ):
         if row[0] in jobs:
             jobs[row[0]]["slots"][row[1]] += row[2]
+    # 地毯素材（job 同原图）不是裂变出的图：不算出图张数、不算选中
     for row in db.q(
-        "SELECT job_id, status, human_decision, COUNT(*) FROM assets"
-        " GROUP BY job_id, status, human_decision"
+        "SELECT job_id, status, human_decision, COUNT(*) FROM assets WHERE status <> ?"
+        " GROUP BY job_id, status, human_decision",
+        (rug.RUG_STATUS,),
     ):
         job = jobs.get(row[0])
         if job is None:
@@ -210,6 +218,8 @@ def _snapshot(ctx: Ctx) -> dict[str, Any]:
         "shelf": shelf.rows(ctx),
         # 上架状态（参考图 → 选中几款、已上架 / 不上了 / 待上架几款）；没开上架状态时为 None，没有「上架」这一步
         "listing": listing.seed_counts(ctx) if listing.enabled(ctx) else None,
+        # 地毯候选表（参考图 → 建没建、地毯待选 / 选中、在扩图、犹豫期里的勾）；没要地毯表的任务不在里面
+        "rug": rug_tables.seed_counts(ctx),
     }
 
 
@@ -501,6 +511,16 @@ def _unfinished_text(
     return parts
 
 
+def _rug_counts(rug_view: dict[str, Any] | None) -> dict[str, int]:
+    """任务 counts 里的地毯几项（rug_pending / rug_approved / rug_canvas_active / rug_ticks）；没要地毯表为 {}。"""
+    if not rug_view:
+        return {}
+    return {
+        f"rug_{key}": int(rug_view.get(key) or 0)
+        for key in ("pending", "approved", "canvas_active", "ticks")
+    }
+
+
 def _family_task(ctx: Ctx, snap: dict[str, Any], fam: dict[str, Any]) -> dict[str, Any]:
     fid, seed_id = fam["family_id"], fam["seed_id"]
     batches = [b for b in snap["batches"] if b["family_id"] == fid]
@@ -706,7 +726,10 @@ def _family_task(ctx: Ctx, snap: dict[str, Any], fam: dict[str, Any]) -> dict[st
                 j["slots"].get("pending", 0) + j["slots"].get("unknown", 0)
                 for j in working
             ),
+            # 地毯候选表：待选 / 选中几张、在扩图几张、犹豫期里的勾几张图；没要地毯表的任务没有这几项
+            **_rug_counts(snap["rug"].get(seed_id)),
         },
+        "rug": snap["rug"].get(seed_id),
         "downloads": downloads,
         "pending_batch": proposed[-1]["batch_id"] if proposed else None,
         "worker_needed": not snap["worker_alive"]

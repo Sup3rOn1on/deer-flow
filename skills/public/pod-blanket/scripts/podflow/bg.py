@@ -43,6 +43,7 @@ KIND_LABELS = {
     "custom": "定制订单出图",
     "patterns-jpg": "图案转 JPG",
     "pull": "拉底账",
+    "rug": "地毯扩图",
 }
 _STARTING_GRACE_SECONDS = 60
 
@@ -382,6 +383,14 @@ def summarize(kind: str, output: dict[str, Any]) -> dict[str, Any]:
             "skipped": output.get("skipped"),
             "packages_built": len(packed.get("built") or []),
             "packages_failed": len(packed.get("failed") or []),
+        }
+    if kind == "rug":
+        # rug canvases：建了几张地毯素材、没扩成 / 扩完已撤掉几张、还排着几张
+        return {
+            **{k: len(output.get(k) or []) for k in ("built", "failed", "cancelled")},
+            "left": output.get("left"),
+            "stopped": output.get("stopped"),
+            "skipped": output.get("skipped"),
         }
     return {}
 

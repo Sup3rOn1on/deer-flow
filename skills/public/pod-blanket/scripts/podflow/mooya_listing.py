@@ -17,6 +17,8 @@
   （在箱的 mooya 存回采集箱）；已上架的走 mooya 底账的改标题（mooya 接 Temu 接口，没接上记「要人去 Temu 后台改」）。
 - 搬单（`export`）：切换那一刻把本机已经进妙手的（建箱中 … 已上架、没上成但有妙手 ID 的）原样搬进 mooya
   （`/temu/listings/import`，mooya 接着推进）；已上架的连底账（快照、人填的列、时间序列、标题同步）一起搬。
+- 地毯素材（rug.py，2026-12-18）：标题按地毯规则由 mooya 写，交单时只带人改的、或 mooya 写好记回本机的（同一款第二家地毯店
+  跟第一家用同一个标题），本机按毛毯规则写的不带；人改的地毯标题没在本机复核，mooya 退回时原因照常写回。
 """
 
 from __future__ import annotations
@@ -24,7 +26,7 @@ from __future__ import annotations
 import datetime as dt
 from typing import Any
 
-from . import labels, lease, mooya, stores, temu, temu_assets, temu_title, trace
+from . import labels, lease, mooya, rug, stores, temu, temu_assets, temu_title, trace
 from .context import Ctx
 from .db import log_event
 from .stages.common import StageError
@@ -71,6 +73,8 @@ EXPORT_STATES = (
 )
 EXPORT_BATCH = 50
 LIST_BATCH = 200
+# mooya 写的标题记回本机时 listing_titles.model 记成它
+MIRROR_MODEL = "mooya"
 
 
 def enabled(ctx: Ctx) -> bool:
@@ -208,6 +212,13 @@ def _labels(ctx: Ctx, row: dict[str, Any], set_id: str | None) -> dict[str, Any]
 def _title_fields(ctx: Ctx, asset_id: str) -> dict[str, Any]:
     title = temu_title.get(ctx, asset_id)
     if not title or not title.get("title"):
+        return {}
+    if (
+        rug.is_rug_asset(ctx, asset_id)
+        and title.get("source") != temu_title.SOURCE_HUMAN
+        and title.get("model") != MIRROR_MODEL
+    ):
+        # 地毯款的标题按地毯规则由 mooya 写：本机按毛毯规则写的不带
         return {}
     meta = {
         k: v
@@ -402,7 +413,7 @@ def _mirror_title(ctx: Ctx, asset_id: str, listing: dict[str, Any]) -> bool:
         text,
         source=temu_title.SOURCE_AUTO,
         meta=meta,
-        model="mooya",
+        model=MIRROR_MODEL,
         via="mooya",
     )
     return True

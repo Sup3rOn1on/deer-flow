@@ -2356,7 +2356,9 @@ def asset_label_of(ctx: Ctx, asset_id: str) -> str:
 
 
 def direction_records(ctx: Ctx, family_id: str) -> list[dict[str, Any]]:
-    """这个系列做过和提过的全部方向（各版本、各批次），按编号排序。"""
+    """这个系列做过和提过的全部方向（各版本、各批次），按编号排序。出图数、选中数只数裂变图（地毯素材不算）。"""
+    from .. import rug  # 地毯模块经 labels 依赖本模块，用时再导入
+
     rows = ctx.db.q(
         "SELECT v.*, j.status AS job_status FROM variants v"
         " LEFT JOIN jobs j ON j.variant_id = v.variant_id"
@@ -2367,8 +2369,8 @@ def direction_records(ctx: Ctx, family_id: str) -> list[dict[str, Any]]:
     for row in rows:
         plan = loads(row["plan_json"], {}) or {}
         assets = ctx.db.q(
-            "SELECT status, human_decision FROM assets WHERE variant_id = ? AND status != 'superseded'",
-            (row["variant_id"],),
+            "SELECT status, human_decision FROM assets WHERE variant_id = ? AND status != 'superseded' AND status <> ?",
+            (row["variant_id"], rug.RUG_STATUS),
         )
         images = sum(1 for a in assets if a["status"] not in ("failed", "rejected"))
         approved = sum(1 for a in assets if a["human_decision"] == "approved")

@@ -27,6 +27,12 @@ from .util import iso, now_iso, parse_iso, utcnow
 
 PREFIX_RE = re.compile(r"^[A-Za-z]{1,6}$")
 KEY_RE = re.compile(r"^[a-z][a-z0-9_]{0,15}$")
+# 店铺品类（2026-12-18，feature-plans/pod-rug）：毛毯店的勾在毛毯候选表、地毯店的勾在地毯候选表；同一家 Temu 店
+# 两个品类各配一行（key、前缀、样板都不同，label 可以都是「1店」）。缺省毛毯（老配置不用改）
+CATEGORY_BLANKET = "blanket"
+CATEGORY_RUG = "rug"
+CATEGORIES = (CATEGORY_BLANKET, CATEGORY_RUG)
+CATEGORY_LABELS = {CATEGORY_BLANKET: "毛毯", CATEGORY_RUG: "地毯"}
 # 领货号连续失败这么多次不再自动试（`temu codes --retry` 清零）
 MAX_CODE_ATTEMPTS = 8
 STATE_CHOSEN = "chosen"
@@ -45,6 +51,7 @@ class Store:
     template_detail_id: str
     brand: str = ""
     brand_id: str = ""
+    category: str = CATEGORY_BLANKET
 
     @property
     def column(self) -> str:
@@ -77,6 +84,9 @@ def all_stores(ctx: Ctx) -> list[Store]:
         brand_id = str(raw.get("brand_id") or "").strip()
         if brand_id and not brand_id.isdigit():
             raise ConfigError(f"temu.stores {key} 的 brand_id 要是妙手里的数字品牌 ID：{brand_id!r}")
+        category = str(raw.get("category") or CATEGORY_BLANKET).strip()
+        if category not in CATEGORIES:
+            raise ConfigError(f"temu.stores {key} 的 category 只能是 {' / '.join(CATEGORIES)}：{category!r}")
         seen.add(key)
         out.append(
             Store(
@@ -88,12 +98,20 @@ def all_stores(ctx: Ctx) -> list[Store]:
                 template_detail_id=str(raw.get("template_detail_id") or "").strip(),
                 brand=str(raw.get("brand") or "").strip(),
                 brand_id=brand_id,
+                category=category,
             )
         )
-    columns = [s.column for s in out]
-    if len(set(columns)) != len(columns):
-        raise ConfigError("temu.stores 里有两家店的「label name」一样，候选表的列名会撞")
+    for category in CATEGORIES:
+        columns = [s.column for s in out if s.category == category]
+        if len(set(columns)) != len(columns):
+            raise ConfigError(
+                f"temu.stores 里有两家{CATEGORY_LABELS[category]}店的「label name」一样，候选表的列名会撞"
+            )
     return out
+
+
+def of_category(items: list[Store], category: str) -> list[Store]:
+    return [s for s in items if s.category == category]
 
 
 def stores(ctx: Ctx) -> list[Store]:
@@ -118,21 +136,26 @@ def get(ctx: Ctx, key: str) -> Store:
     raise StageError(f"temu.stores 里没有店铺 {key}")
 
 
-def resolve(ctx: Ctx, ref: str) -> Store:
-    """对话 / 命令里说的店铺：key、label（3店）、店名或列名都认。"""
+def resolve(ctx: Ctx, ref: str, category: str = CATEGORY_BLANKET) -> Store:
+    """对话 / 命令里说的店铺：key、label（3店）、店名或列名都认。key 唯一、不看品类；label / 店名 / 列名只在
+    category 那个品类的店里认（两个品类的店都叫「1店」，缺省是毛毯）。"""
     text = (ref or "").strip()
-    for store in all_stores(ctx):
-        if text in (store.key, store.label, store.name, store.column):
+    everything = all_stores(ctx)
+    for store in everything:
+        if text == store.key:
+            return store
+    for store in of_category(everything, category):
+        if text in (store.label, store.name, store.column):
             return store
     raise StageError(
         f"不认识店铺 {ref!r}：可以写 "
-        + " / ".join(f"{s.label}（{s.name}）" for s in all_stores(ctx))
+        + " / ".join(f"{s.label}（{s.name}）" for s in of_category(everything, category))
     )
 
 
-def column_stores(ctx: Ctx) -> dict[str, Store]:
-    """候选表列名 → 店铺。"""
-    return {s.column: s for s in stores(ctx)}
+def column_stores(ctx: Ctx, category: str = CATEGORY_BLANKET) -> dict[str, Store]:
+    """这个品类候选表的列名 → 店铺（毛毯候选表只放毛毯店的列，地毯候选表只放地毯店的列）。"""
+    return {s.column: s for s in of_category(stores(ctx), category)}
 
 
 def _order(ctx: Ctx) -> dict[str, int]:

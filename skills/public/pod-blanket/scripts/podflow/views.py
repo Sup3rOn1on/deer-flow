@@ -32,6 +32,12 @@
 - 候选表视图版本 12（2026-11-11 用户定）：「N店已选」的卡片在这家店的勾后面再放「2D 标签」（Layout.beside，和店铺一起勾的列），
   其余不变；表里没有这一列的老表照旧只有主键和这家店的勾。版本 11 起的表重摆时不再重写已有画册的筛选（人手改过的不改回，
   2026-11-11 用户定；candidates._FILTERS_SINCE、ensure_store_boards(refilter=)）。
+- 毛毯 / 地毯分表（2026-12-18，feature-plans/pod-rug，rug_tables.py）：有地毯表的任务的两张候选表各多一列程序写的镜像列
+  （毛毯表「地毯已选」、地毯表「毛毯已选」，值如「1店 3店」）和隐藏的公式列「店铺键」（Layout.key_field，key_formula：
+  `CONCATENATE(IF(AND(NOT(ISBLANK(选款结果)),N店列),"N店 ",""),…,镜像列)`，套图行、表顶几行是空的），「N店已选」改成
+  按它筛 `[店铺键, "contains", "N店"]`（key_conditions；v3 读回来写成 intersects，set_filter 比较时当同一个）：本表这家店
+  勾着、或另一品类已选这家店的款都在里面；卡片在这家店的勾（和 beside）后面再放镜像列（Layout.mirror）。没有 key_field 的
+  Layout（没地毯表的任务）照旧按勾选框筛。
 - 选中的款（视图版本 2，2026-10-30 用户定）：从左到右是表格「全部」（第一个，不筛选，「不上了」的款只在这里）、画册
   「看图」、表格「待上架」（上架状态是待上架、上架失败或为空）、「上架中」「已上架」；「看图」和「待上架」一样筛。新建的表
   建表时就这样建；之前那一套（第一个表格「待上架」+ 画册「看图」+ 表格「已上架」「全部」）在表格同步时就地改：先删掉后面的
@@ -95,7 +101,14 @@ STORE_KEY_PREFIX = "store:"
 PICK_YES = "是"
 # Base v3 筛选「不为空」：写两项 [列, "non_empty"]，读回来是三项（第三项 null）；写 isNotEmpty 也认，notEmpty、!= "" 报错
 NON_EMPTY = "non_empty"
+# Base v3 筛选「包含」（店铺键，2026-12-18 探针）：写 contains，读回来是 intersects
+CONTAINS = "contains"
+_CONTAINS_READBACK = "intersects"
 _FORMULA = 20
+KEY_HELP = (
+    "程序建的公式列，不用填也别删：这一行在哪几家店已选（本表勾着的店，加上另一品类已经选了的店），"
+    "画册「N店已选」按它筛"
+)
 TO_LIST_VIEW = "待上架"
 IN_PROGRESS_VIEW = "上架中"
 LISTED_VIEW = "已上架"
@@ -187,9 +200,14 @@ def is_option(field: dict[str, Any], option: str) -> dict[str, Any]:
     }
 
 
+def store_label(column: str) -> str:
+    """店铺列「3店 CozWeave H」的店名前缀「3店」（画册名、店铺键里都用它）。"""
+    return column.split(" ", 1)[0]
+
+
 def store_board_name(column: str) -> str:
     """店铺列「3店 CozWeave H」的画册名「3店已选」。"""
-    return f"{column.split(' ', 1)[0]}{STORE_BOARD_SUFFIX}"
+    return f"{store_label(column)}{STORE_BOARD_SUFFIX}"
 
 
 def store_key(column: str) -> str:
@@ -341,6 +359,8 @@ class Layout:
     beside：紧跟店铺列的列（「2D 标签」：和店铺一起勾），「N店已选」的卡片上也放；不进 picks。
     pick_field / picks：候选表「算已选」的公式列和算它时看的勾选框（「选中」和店铺列）；pick_field 为 None 时
     「已选中」照旧按选款结果筛（「N店已选」都直接按勾选框筛）。
+    key_field / mirror：有地毯表的任务的候选表（rug_tables）：公式列「店铺键」（按 stores 和 mirror 的第一列算，
+    key_formula）和程序写的镜像列；给了 key_field 时「N店已选」按它筛（key_conditions），卡片再放 mirror。
     """
 
     front: tuple[str, ...]
@@ -354,6 +374,8 @@ class Layout:
     beside: tuple[str, ...] = ()
     pick_field: str | None = None
     picks: tuple[str, ...] = ()
+    key_field: str | None = None
+    mirror: tuple[str, ...] = ()
 
     def boards(self) -> tuple[tuple[str, ...] | None, ...]:
         """候选表三个画册（CANDIDATE_BOARDS 的先后）各自的卡片字段。"""
@@ -364,8 +386,9 @@ class Layout:
         )
 
     def store_cards(self, column: str) -> tuple[str, ...]:
-        """店铺画册的卡片字段：主键（画册卡片上去不掉）、这家店那一列和紧跟店铺列的列（beside，如「2D 标签」）。"""
-        return (*(self.gallery or ())[:1], column, *self.beside)
+        """店铺画册的卡片字段：主键（画册卡片上去不掉）、这家店那一列和紧跟店铺列的列（beside，如「2D 标签」），
+        有镜像列时最后是它（另一品类已选的店）。"""
+        return (*(self.gallery or ())[:1], column, *self.beside, *self.mirror)
 
     def store_galleries(self, ids: dict[str, str]) -> dict[str, tuple[str, ...]]:
         """{店铺画册 id: 卡片字段}（ids 是视图 id，只认 stores 里的列）。"""
@@ -438,7 +461,7 @@ def set_filter(
     conditions: list[list[Any]],
 ) -> bool:
     """Base v3 写视图筛选（全「且」）：conditions = [[列名, "==", 值]…]，勾选框值写 true、文本写字符串，「不为空」写
-    [列名, NON_EMPTY]；已经是这样的不写（v3 写接口有频率限制）。返回写了没有。"""
+    [列名, NON_EMPTY]、「包含」写 [列名, CONTAINS, 文字]；已经是这样的不写（v3 写接口有频率限制）。返回写了没有。"""
     path = f"{_v3_view(info, table_id, view_id)}/filter"
     body = {"logic": "and", "conditions": conditions}
     current = _v3_call(api, "GET", path) or {}
@@ -449,8 +472,16 @@ def set_filter(
 
 
 def _padded(conditions: list[list[Any]]) -> list[list[Any]]:
-    """v3 读回来的条件都是三项（「不为空」这种没有值的第三项是 null）：比较前补齐。"""
-    return [[*c, *([None] * (3 - len(c)))] for c in conditions]
+    """v3 读回来的条件都是三项（「不为空」这种没有值的第三项是 null）：比较前补齐。「包含」写的是 contains、读回来是
+    intersects（值可能套成列表）：当成同一个，免得每次同步都重写。"""
+    out = []
+    for c in conditions:
+        item = [*c, *([None] * (3 - len(c)))]
+        if item[1] in (CONTAINS, _CONTAINS_READBACK):
+            value = item[2]
+            item[1:3] = [CONTAINS, tuple(str(v) for v in value) if isinstance(value, list) else (str(value),)]
+        out.append(item)
+    return out
 
 
 def pick_formula(
@@ -477,31 +508,42 @@ def pick_formula(
     return f'IF({cond},"{PICK_YES}","")'
 
 
-def ensure_pick_field(
+def key_formula(
+    table_id: str,
+    fields: list[dict[str, Any]],
+    *,
+    state_field: str,
+    columns: tuple[str, ...],
+    mirror: str | None = None,
+) -> str:
+    """「店铺键」的公式（2026-12-18 飞书探针实测）：选款结果不为空（候选行）且这家店勾着 → 「N店 」，几家店连起来，最后接上
+    镜像列（另一品类已选的店，程序写的「1店 3店」）；套图行、表顶几行的选款结果是空的，算出来是空。表里还没有的列不算。"""
+    by_name = {f["field_name"]: f for f in fields}
+
+    def ref(name: str) -> str:
+        return f"bitable::$table[{table_id}].$field[{by_name[name]['field_id']}]"
+
+    state = ref(state_field)
+    parts = [
+        f'IF(AND(NOT(ISBLANK({state})),{ref(c)}),"{store_label(c)} ","")'
+        for c in columns
+        if c in by_name
+    ]
+    if mirror and mirror in by_name:
+        parts.append(ref(mirror))
+    return f"CONCATENATE({','.join(parts)})" if parts else '""'
+
+
+def _ensure_formula(
     api: feishu.Client,
     info: dict[str, Any],
     table_id: str,
-    *,
     fields: list[dict[str, Any]],
-    state_field: str,
-    picked_option: str,
-    pending_option: str,
-    layout: Layout,
+    name: str,
+    want: str,
     help_text: str = "",
 ) -> list[dict[str, Any]]:
-    """建好或改对 layout.pick_field 这一列公式（没有就建，公式不一样就改：店铺列变了、从模板复制来的表引用的还是模板）。
-    返回表里现在的列（写过就重新列一遍）。"""
-    name = layout.pick_field
-    if not name:
-        return fields
-    want = pick_formula(
-        table_id,
-        fields,
-        state_field=state_field,
-        picked_option=picked_option,
-        pending_option=pending_option,
-        picks=layout.picks,
-    )
+    """公式列 name 建好或改对成 want（没有就建，不一样就改）。返回表里现在的列（写过就重新列一遍）。"""
     path = f"/bitable/v1/apps/{table_registry.app_for(info, table_id)}/tables/{table_id}/fields"
     body: dict[str, Any] = {"field_name": name, "type": _FORMULA, "property": {"formula_expression": want}}
     if help_text:
@@ -516,6 +558,43 @@ def ensure_pick_field(
     return list_fields(api, info, table_id)
 
 
+def ensure_pick_field(
+    api: feishu.Client,
+    info: dict[str, Any],
+    table_id: str,
+    *,
+    fields: list[dict[str, Any]],
+    state_field: str,
+    picked_option: str,
+    pending_option: str,
+    layout: Layout,
+    help_text: str = "",
+) -> list[dict[str, Any]]:
+    """建好或改对 layout.pick_field 这一列公式（没有就建，公式不一样就改：店铺列变了、从模板复制来的表引用的还是模板）；
+    layout 带「店铺键」（key_field）时它也一样建好 / 改对。返回表里现在的列（写过就重新列一遍）。"""
+    name = layout.pick_field
+    if name:
+        want = pick_formula(
+            table_id,
+            fields,
+            state_field=state_field,
+            picked_option=picked_option,
+            pending_option=pending_option,
+            picks=layout.picks,
+        )
+        fields = _ensure_formula(api, info, table_id, fields, name, want, help_text)
+    if layout.key_field:
+        want = key_formula(
+            table_id,
+            fields,
+            state_field=state_field,
+            columns=layout.stores,
+            mirror=layout.mirror[0] if layout.mirror else None,
+        )
+        fields = _ensure_formula(api, info, table_id, fields, layout.key_field, want, KEY_HELP)
+    return fields
+
+
 def picked_conditions(layout: Layout) -> list[list[Any]]:
     """画册「已选中」：公式列算出来是「是」。"""
     return [[layout.pick_field, "==", PICK_YES]]
@@ -525,6 +604,18 @@ def store_conditions(column: str, state_field: str) -> list[list[Any]]:
     """画册「N店已选」（视图版本 11）：这家店那一列勾着，且选款结果不为空（套图行、表顶几行是空的）。直接看勾选框，
     勾上立刻出现。"""
     return [[column, "==", True], [state_field, NON_EMPTY]]
+
+
+def key_conditions(key_field: str, column: str) -> list[list[Any]]:
+    """有地毯表的任务的「N店已选」：店铺键里有「N店」（本表这家店勾着的候选行，或另一品类已选这家店的）。"""
+    return [[key_field, CONTAINS, store_label(column)]]
+
+
+def board_conditions(layout: Layout, column: str, state_field: str) -> list[list[Any]]:
+    """「N店已选」该写的筛选：带店铺键的按它筛，否则按勾选框筛。"""
+    if layout.key_field:
+        return key_conditions(layout.key_field, column)
+    return store_conditions(column, state_field)
 
 
 def set_cover(
@@ -694,9 +785,10 @@ def ensure_store_boards(
     refilter: bool = True,
 ) -> dict[str, str]:
     """layout.stores 里每家店一个画册「N店已选」（视图版本 7）：按名字认已有的、没有就在最后建，筛选写成这家店那一列
-    勾着且选款结果不为空（视图版本 11，store_conditions，不看公式列）；refilter=False 时已有的画册不重写筛选（人手改过的
-    不改回），只给新建的写；给了 order_field 时新建的按它升序排（resort 时都重设）。卡片和封面不在这里摆（交给
-    apply_layout，见 Layout.store_galleries）。表里还没有的店铺列跳过。返回 {"store:<列名>": view_id}。"""
+    勾着且选款结果不为空（视图版本 11，store_conditions，不看公式列；layout 带店铺键时写成店铺键包含「N店」，
+    key_conditions）；refilter=False 时已有的画册不重写筛选（人手改过的不改回），只给新建的写；给了 order_field 时新建的
+    按它升序排（resort 时都重设）。卡片和封面不在这里摆（交给 apply_layout，见 Layout.store_galleries）。表里还没有的
+    店铺列跳过。返回 {"store:<列名>": view_id}。"""
     if not layout.stores:
         return {}
     if fields is None:
@@ -717,7 +809,7 @@ def ensure_store_boards(
             view_id = _create(api, info, table_id, name, "gallery")
             existing.append({"view_id": view_id, "view_name": name, "view_type": "gallery"})
         if created or refilter:
-            set_filter(api, info, table_id, view_id, store_conditions(column, state_field))
+            set_filter(api, info, table_id, view_id, board_conditions(layout, column, state_field))
         if order_field and (resort or created):
             set_sort(api, info, table_id, view_id, order_field)
         out[store_key(column)] = view_id

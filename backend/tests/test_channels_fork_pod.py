@@ -195,6 +195,13 @@ class TestPodCardBuilders:
         # 不是 https 的链接不画
         bogus = build_pod_dashboard_card({**DASHBOARD, "table_url": "javascript:alert(1)"})
         assert "选款表" not in _labels(bogus) and not [b for b in _buttons(bogus) if "url" in b]
+        # 那个任务有地毯候选表（2026-12-18，pod-rug）：「毛毯选款表」「地毯选款表」两个链接
+        rug_url = "https://example.feishu.cn/base/bascn2"
+        both = build_pod_dashboard_card({**DASHBOARD, "table_url": url, "rug_table_url": rug_url})
+        assert _labels(both)[6:9] == ["已选款", "毛毯选款表", "地毯选款表"]
+        assert [b["url"] for b in _buttons(both) if "url" in b] == [url, rug_url]
+        bad_rug = build_pod_dashboard_card({**DASHBOARD, "table_url": url, "rug_table_url": "javascript:alert(1)"})
+        assert "选款表" in _labels(bad_rug) and "地毯选款表" not in _labels(bad_rug)
 
     def test_dashboard_renders_progress_and_next_step_buttons(self):
         view = {
@@ -242,6 +249,11 @@ class TestPodCardBuilders:
         assert first == {"tag": "button", "text": {"tag": "plain_text", "content": "打开选款表"}, "type": "primary", "url": "https://example.feishu.cn/base/bascn1"}
         bogus = build_pod_gallery_card({**page, "table_url": "javascript:alert(1)"}, {"/t.jpg": "img_t"})
         assert not [b for b in _buttons(bogus) if "url" in b]
+        both = build_pod_gallery_card(
+            {**page, "table_url": "https://example.feishu.cn/base/bascn1", "rug_table_url": "https://example.feishu.cn/base/bascn2"},
+            {"/t.jpg": "img_t"},
+        )
+        assert [b["text"]["content"] for b in _buttons(both) if "url" in b] == ["打开毛毯选款表", "打开地毯选款表"]
 
     def test_review_items_render_thumbnails_and_decisions(self):
         page = _page([_item("RV0001", ["/a.jpg"], hint="要改图：进入 POD 对话"), _item("RV0002", ["/b.jpg", "/c.jpg"])], total=6, offset=3, types=["asset_dup"])
@@ -1359,7 +1371,39 @@ class TestPodShelf:
         assert host.scheduled == []
 
     def test_shelf_actions_are_registered(self):
-        assert {"pod_shelf", "pod_archive", "pod_restore"} <= pod_cards.POD_CARD_ACTIONS
+        assert {"pod_shelf", "pod_archive", "pod_restore", "pod_rug_add"} <= pod_cards.POD_CARD_ACTIONS
+
+    def test_rug_add_comes_back_to_tasks_or_task_detail(self, store):
+        added = {"seed_id": "S01", "added": True, "table_id": None, "url": None, "sync_task": "BG0101", "waiting": None}
+        bridge = _FakeBridge({("table", "rug-add"): added, ("ui", "tasks"): _tasks_view(), ("ui", "history"): _history_view()})
+        host = _Host(store, bridge)
+        payload = host._card_action_pod_rug_add(_ctx(store, {"action": "pod_rug_add", "seed": "S01"}))
+        assert payload["toast"]["content"] == "正在给 S01 加地毯表…"
+        # 任务明细卡上点的（带 family）回任务明细卡；family 不像系列编号的当没带
+        host._card_action_pod_rug_add(_ctx(store, {"action": "pod_rug_add", "seed": "S01", "family": "F01"}))
+        host._card_action_pod_rug_add(_ctx(store, {"action": "pod_rug_add", "seed": "S01", "family": "F01; rm"}))
+        host.drain()
+        assert [c for c in bridge.calls if c[0] == "table"] == [("table", "rug-add", "--seed", "S01", "--by", "feishu:ou_x")] * 3
+        assert ("ui", "history", "--offset", "0", "--family", "F01") in bridge.calls
+        titles = [card["header"]["title"]["content"] for _, card in host.patched]
+        assert titles == ["POD 任务列表（3）", "任务明细｜S01 · F01", "POD 任务列表（3）"]
+        assert "已给 **S01** 加地毯候选表：表格同步马上建好，建在毛毯候选表旁边" in _texts(host)[0]
+        assert "已给 **S01** 加地毯候选表" in host.patched[1][1]["elements"][0]["content"]
+        # 已经有了、引擎拒绝：写明，不再加
+        bridge.responses[("table", "rug-add")] = {**added, "added": False, "table_id": "tbl1", "url": "https://example.feishu.cn/base/x"}
+        host._card_action_pod_rug_add(_ctx(store, {"action": "pod_rug_add", "seed": "S01"}))
+        host.drain()
+        assert "**S01** 已经有地毯候选表" in _texts(host)[-1]
+        bridge.responses[("table", "rug-add")] = PodctlError("S01 的毛毯候选表不在周表格里：加不了地毯表")
+        host._card_action_pod_rug_add(_ctx(store, {"action": "pod_rug_add", "seed": "S01"}))
+        host.drain()
+        assert "**S01 没有加上地毯表**：S01 的毛毯候选表不在周表格里：加不了地毯表" in _texts(host)[-1]
+
+    @pytest.mark.parametrize("value", [{"seed": "S01; rm -rf"}, {"seed": "--force"}, {"seed": "F01"}, {"seed": 1}, {}])
+    def test_rug_add_rejects_bad_task_ids(self, store, value):
+        host = _Host(store, _FakeBridge({}))
+        assert host._card_action_pod_rug_add(_ctx(store, value))["toast"]["type"] == "error"
+        assert host.scheduled == []
 
 
 class TestPodTimelineAndGallery:

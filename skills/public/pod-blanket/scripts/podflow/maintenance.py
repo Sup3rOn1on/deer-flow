@@ -13,6 +13,8 @@ from . import (
     lease,
     long_retry,
     packages,
+    rug,
+    rug_canvas,
     scenes,
     state,
     store,
@@ -431,7 +433,8 @@ def redo_jobs(
     - 图（含修复版）标「已被新版本取代」，文件与出图记录留着；选款 / 质检待审关掉（不算人工没选），候选表里的行删掉；
     - 出图槽位重置，之前的出图调用标作废（不计尝试次数，幂等键接着编号），新图是新编号；
     - 已出完（done）的批次放回 planned，选中的方向接着出，出完重新生成批次反馈。
-    拒绝：任务还没结束（排队、在出、阻断）、有图已经被选中、有结果未知的出图请求。
+    拒绝：任务还没结束（排队、在出、阻断）、有图已经被选中（含在用的地毯素材）、有结果未知的出图请求。
+    地毯素材（job 同原图）不是这个任务出的图：不标取代、不删行（撤掉了的也留着）。
     """
     job_ids = _redo_targets(ctx, ids)
     plans: list[dict[str, Any]] = []
@@ -447,6 +450,16 @@ def redo_jobs(
             )
         ]
         approved = [a["asset_id"] for a in assets if a["human_decision"] == "approved"]
+        # 地毯选中了、还在扩图（地毯素材还没建）的原图也不能作废：扩完要用它
+        approved += [
+            r["asset_id"]
+            for r in _rows_in(
+                ctx.db,
+                f"SELECT asset_id FROM rug_items WHERE decision = '{rug.DECISION_APPROVED}'"
+                " AND rug_asset_id IS NULL AND asset_id IN ({in})",
+                [a["asset_id"] for a in assets],
+            )
+        ]
         if approved:
             raise StageError(
                 f"{job_id} 的 {'、'.join(approved)} 已经选中：选中的款不能作废，这个方向不重出"
@@ -468,7 +481,7 @@ def redo_jobs(
             raise StageError(
                 f"{job_id} 有结果未知的出图请求 {'、'.join(unknown)}：先用 podctl reconcile 对账"
             )
-        live = [a["asset_id"] for a in assets if a["status"] != "superseded"]
+        live = [a["asset_id"] for a in assets if a["status"] not in ("superseded", rug.RUG_STATUS)]
         reviews = _rows_in(
             ctx.db,
             "SELECT review_id FROM reviews WHERE status = 'open'"
@@ -991,9 +1004,15 @@ def _purge_scope(
         ):
             if (loads(r["payload_json"], {}) or {}).get(key) in values:
                 events.add(r["event_id"])
+    # 地毯素材的画布放在 assets/rug/<原图>/（不在方向目录里）
+    rug_sources = {
+        r["asset_id"]
+        for r in _rows_in(db, "SELECT asset_id FROM rug_items WHERE asset_id IN ({in})", asset_ids)
+    }
     prefixes = sorted(
         {f"assets/families/{v['family_id']}/{v['variant_id']}/" for v in variants}
         | {f"assets/seeds/{s}/" for s in seeds}
+        | {f"{rug_canvas.CANVAS_DIR}/{s}/" for s in rug_sources}
         | set(scene["prefixes"])
     )
     local_files = [f"cache/thumbs/seed-{s}.jpg" for s in seeds]
@@ -1131,6 +1150,7 @@ def purge_old(
     - 系列 family_id 里低于 keep_version（必须是最新版本）的批次：方向、任务、出图槽位、图（含选中的款）、
       待审、反馈、选款表与候选表里的行（整张参考图删掉时连候选表和验收压缩包）、这些编号的动态与后台任务，以及这些旧版本与没人再用的拆解、假设；
     - seeds：整张参考图连同它的系列、批次、拆解；
+    - 这些图的地毯选款与地毯素材（job 同原图，画布在 assets/rug/<原图>/；领了号、在上架的照样挡住不删）；
     - 库里删完再删文件：OSS 对象、登记与本机副本（按方向 / 参考图目录），以及文件名带这些批次号的 reports 文件。
     调用账本（provider_calls）和后台日志文件不删，编号计数器不回收。
     """
@@ -1185,6 +1205,10 @@ def purge_old(
             _delete_in(conn, name, "asset_id", plan["assets"])
         _delete_in(conn, "table_cells", "asset_id", plan["assets"])
         _delete_in(conn, "base_checks", "asset_id", plan["assets"])
+        # 地毯选款、地毯候选表的行与镜像（按原图记，外键指着 assets / seeds）
+        for name in ("rug_items", "rug_rows", "rug_codes"):
+            _delete_in(conn, name, "asset_id", plan["assets"])
+        _delete_in(conn, "rug_tables", "seed_id", plan["seeds"])
         _delete_in(conn, "scene_images", "set_id", plan["scene_sets"])
         _delete_in(conn, "scene_files", "set_id", plan["scene_sets"])
         _delete_in(conn, "scene_set_clients", "set_id", plan["scene_sets"])

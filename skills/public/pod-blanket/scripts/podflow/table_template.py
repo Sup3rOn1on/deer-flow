@@ -391,8 +391,9 @@ def _tables(api: feishu.Client, info: dict[str, Any]) -> dict[str, str]:
 def galleries(ctx: Ctx, api: feishu.Client) -> dict[str, Any]:
     """所有画册的直达链接（封面效果只能在飞书里改，改的时候一个个点开）：候选表模板和各任务候选表的「全部画册」「已选中」
     「待选」「N店已选」（还没升级的少几个，每项带 view），「选中的款」「已上架的款」的「看图」；每周选款表另有模板表格的三张模板表
-    （周表格都从它复制）、每天的「选中的款」。库里有、飞书里已经没有的候选表列在 missing。"""
-    from . import books, listed_table  # 都依赖表格模块，放到用时再导入
+    （周表格都从它复制）、每天的「选中的款」。库里有、飞书里已经没有的候选表列在 missing。地毯候选表模板（模板表格和各本周表格
+    补上的那张，rug_tables）和各任务的地毯候选表也列（kind 带 rug），画册同候选表。"""
+    from . import books, listed_table, rug_tables  # 都依赖表格模块，放到用时再导入
 
     info = feishu_table.base(ctx)
     if not info:
@@ -427,7 +428,7 @@ def galleries(ctx: Ctx, api: feishu.Client) -> dict[str, Any]:
             ids = meta.get("views") or {}
             boards = (
                 candidate_boards(ids)
-                if kind == "candidate"
+                if kind in ("candidate", "rug")
                 else [(views.GALLERY_VIEW, ids.get("gallery"))]
             )
             for view, view_id in boards:
@@ -441,24 +442,25 @@ def galleries(ctx: Ctx, api: feishu.Client) -> dict[str, Any]:
                         ),
                     }
                 )
-    # 各本周表格里的「候选表模板」（这一周的新候选表从它复制）
+    # 各本周表格里的「候选表模板」（这一周的新候选表从它复制）和补上的「地毯候选表模板」
     for found_book in books.books(ctx):
-        meta = (found_book.get("templates") or {}).get("candidate") or {}
         names = tables_of(found_book["app_token"])
-        if meta.get("table_id") not in names:
-            continue
-        for view, view_id in candidate_boards(meta.get("views") or {}):
-            items.append(
-                {
-                    "kind": "week_template:candidate",
-                    "book_id": found_book["book_id"],
-                    "name": names[meta["table_id"]],
-                    "view": view,
-                    "url": views.link(
-                        found_book.get("url"), table_id=meta["table_id"], view_id=view_id
-                    ),
-                }
-            )
+        for kind in ("candidate", "rug"):
+            meta = (found_book.get("templates") or {}).get(kind) or {}
+            if meta.get("table_id") not in names:
+                continue
+            for view, view_id in candidate_boards(meta.get("views") or {}):
+                items.append(
+                    {
+                        "kind": f"week_template:{kind}",
+                        "book_id": found_book["book_id"],
+                        "name": names[meta["table_id"]],
+                        "view": view,
+                        "url": views.link(
+                            found_book.get("url"), table_id=meta["table_id"], view_id=view_id
+                        ),
+                    }
+                )
     for scope in books.scopes(ctx):
         names = tables_of(scope["app_token"])
         if scope["table_id"] not in names:
@@ -497,6 +499,25 @@ def galleries(ctx: Ctx, api: feishu.Client) -> dict[str, Any]:
                         table_id=row["table_id"],
                         view_id=view_id,
                     ),
+                }
+            )
+    for row in ctx.db.q(
+        "SELECT seed_id, table_id FROM rug_tables WHERE table_id IS NOT NULL ORDER BY seed_id"
+    ):
+        day = books.table_day(ctx, row["table_id"])
+        names = tables_of(day["app_token"]) if day else {}
+        if row["table_id"] not in names:
+            missing.append({"seed_id": row["seed_id"], "table_id": row["table_id"], "kind": "rug"})
+            continue
+        for view, view_id in candidate_boards(rug_tables.view_ids(ctx, row["table_id"])):
+            items.append(
+                {
+                    "kind": "rug",
+                    "seed_id": row["seed_id"],
+                    "day": day["day"],
+                    "name": names[row["table_id"]],
+                    "view": view,
+                    "url": views.link(day.get("url"), table_id=row["table_id"], view_id=view_id),
                 }
             )
     for bid, where, meta in listed_table._places(ctx):

@@ -693,6 +693,108 @@ def _temu_checks(ctx: Ctx, *, probe: bool = False) -> list[dict[str, Any]]:
     return checks
 
 
+def _rug_checks(ctx: Ctx) -> list[dict[str, Any]]:
+    """POD 地毯（rug.enabled，2026-12-18）：配了地毯店、扩图配置合法、地毯款交 mooya 上架；mooya 有地毯套图预设，
+    mooya 的店铺行里地毯店同 key / 前缀 / 列名、标题规则是 rug；扩图没有卡在 mooya 配置错误上、没有没扩成的。"""
+    from . import mooya_listing, rug, rug_canvas  # 地毯模块依赖上架模块，放到用时再导入
+
+    if not rug.enabled(ctx):
+        return [_check("POD 地毯（rug.enabled）", True, "关着")]
+    rug_stores = rug.rug_stores(ctx)
+    checks = [
+        _check(
+            "开了地毯要配地毯店（temu.stores 里 category: rug 的店，temu.enabled 要开着）",
+            bool(rug_stores),
+            "、".join(f"{s.column}（{s.key} 前缀 {s.prefix}）" for s in rug_stores)
+            or "一家地毯店都没配：地毯表不建、地毯勾店不生效",
+        )
+    ]
+    try:
+        settings = rug.outpaint_settings(ctx)
+        checks.append(
+            _check(
+                "地毯扩图配置（rug.outpaint）",
+                True,
+                f"{settings['aspect']} · {settings['rules']} · 摆法 {settings['placement']} · 同时 {settings['max_in_flight']} 张"
+                f" · 拒收 {settings['max_attempts']} 次记没扩成 · 超时 {settings['timeout_seconds']} 秒",
+            )
+        )
+    except cfgmod.ConfigError as exc:
+        checks.append(_check("地毯扩图配置（rug.outpaint）", False, str(exc)))
+    checks.append(
+        _check(
+            "地毯款交 mooya 上架（temu.engine: mooya）",
+            mooya_listing.enabled(ctx),
+            "地毯样板、地毯标题规则都在 mooya"
+            if mooya_listing.enabled(ctx)
+            else "本机引擎不上地毯：地毯款会一直等在「地毯款只交 mooya 上架」",
+        )
+    )
+    preset = rug.preset(ctx)
+    try:
+        with mooya.Client(ctx, client=mooya.submit_client(ctx)) as api:
+            presets = [p.get("name") for p in api.health().get("presets") or []]
+        checks.append(
+            _check(
+                "mooya 有地毯套图预设（mooya.preset_rug）",
+                preset in presets,
+                {"preset_rug": preset, "presets": presets},
+            )
+        )
+    except mooya.MooyaError as exc:
+        checks.append(_check("mooya 有地毯套图预设（mooya.preset_rug）", False, str(exc), level="warn"))
+    if rug_stores:
+        try:
+            with mooya.Client(ctx, client=mooya_listing.client_name(ctx)) as api:
+                found = {s.get("key"): s for s in api.temu_stores().get("stores") or []}
+        except (mooya.MooyaError, StageError) as exc:
+            checks.append(_check("地毯店两边一致（mooya /temu/stores）", False, f"mooya 连不上：{exc}"[:300], level="warn"))
+        else:
+            problems = []
+            for store_ in rug_stores:
+                spec = found.get(store_.key)
+                if spec is None:
+                    problems.append(f"mooya 里没有地毯店 {store_.column}（{store_.key}）")
+                    continue
+                if spec.get("titleRules") != rug_canvas.TITLE_RULES:
+                    problems.append(
+                        f"{store_.column} 在 mooya 的标题规则是 {spec.get('titleRules')!r}，要是 {rug_canvas.TITLE_RULES}"
+                        "（不然按毛毯规则写标题）"
+                    )
+                if spec.get("prefix") != store_.prefix:
+                    problems.append(f"{store_.column} 的货号前缀两边不一样（本机 {store_.prefix} / mooya {spec.get('prefix')}）")
+                if spec.get("column") and spec["column"] != store_.column:
+                    problems.append(f"{store_.key} 的列名两边不一样（本机「{store_.column}」/ mooya「{spec['column']}」）")
+            checks.append(
+                _check(
+                    "地毯店两边一致（mooya /temu/stores：同 key、前缀、列名，标题规则 rug）",
+                    not problems,
+                    "；".join(problems) or "、".join(s.column for s in rug_stores),
+                )
+            )
+    info = rug_canvas.status(ctx)
+    checks.append(
+        _check(
+            "地毯扩图没有卡在 mooya 配置错误上",
+            not info["service_error"],
+            info["service_error"] or "无",
+            level="warn",
+        )
+    )
+    failed = [i for i in info["items"] if i["canvas_state"] == rug.CANVAS_FAILED and i["decision"] == rug.DECISION_APPROVED]
+    checks.append(
+        _check(
+            "地毯扩图没有没扩成的",
+            not failed,
+            [f"{i['source_id']}：{i['error']}" for i in failed[:10]] + ["修好后 podctl rug canvases --retry"]
+            if failed
+            else f"排着 {info['canvas'].get(rug.CANVAS_QUEUED, 0)} 张、在扩 {info['canvas'].get(rug.CANVAS_RUNNING, 0)} 张",
+            level="warn",
+        )
+    )
+    return checks
+
+
 def _shelf_checks(ctx: Ctx, table: dict[str, Any]) -> list[dict[str, Any]]:
     """任务归档、上架状态、默认视图：块接口能用（挪候选表要它）、自动归档开没开、有没有挪不动 / 没建成的。"""
     from . import candidates, feishu, shelf  # 候选表模块依赖很多模块，放到用时再导入
@@ -1018,6 +1120,7 @@ def run(ctx: Ctx, *, probe: bool = False) -> dict[str, Any]:
     checks.extend(dna_backfill.doctor_checks(ctx))
     checks.extend(_pattern_checks(ctx))
     checks.extend(_temu_checks(ctx, probe=probe))
+    checks.extend(_rug_checks(ctx))
 
     for pid in ["G00", *STAGES, "P00", "P09", "P10"]:
         try:

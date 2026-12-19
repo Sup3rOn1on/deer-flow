@@ -1,7 +1,8 @@
 """飞书卡片和 POD 对话里的称呼：提到编号时带上名字，和选款表、候选表是同一套写法。
 
 - 任务（参考图）S01：「S01 森林三伙伴水彩 1020」；系列 / 批次 F01 / B008：「S01 森林三伙伴水彩 1020 · B008」
-- 素材 IMG00123：「IMG00123_三伙伴开怀大笑」（和候选表「素材」列、下载下来的原图同名）
+- 素材 IMG00123：「IMG00123_三伙伴开怀大笑」（和候选表「素材」列、下载下来的原图同名）；地毯款（2026-12-18，
+  feature-plans/pod-rug）后面带「（地毯）」：「IMG00200_三伙伴开怀大笑（地毯）」，方向短语和它的原图一样（同一个方向）
 - 方向 V0012 / 出图任务 J0012：「V0012 三伙伴开怀大笑」（挑选方向时看到的标题）
 
 没起名、找不到所属方向时只有编号。只用来显示：命令参数和按钮回调里仍然只用编号。
@@ -14,7 +15,7 @@ from typing import Any
 
 from .context import Ctx
 from .stages.common import subject_label, task_label
-from .stages.plan import asset_label, asset_label_of, direction_summary
+from .stages.plan import asset_label, direction_summary
 from .util import loads
 
 # 批量查询时一条语句最多带多少个编号（老版本 SQLite 的变量上限是 999）
@@ -53,9 +54,24 @@ def _titled(ref: str, row: Any) -> str:
     return f"{ref} {title}" if title else ref
 
 
+def _asset_named(asset_id: str, row: Any) -> str:
+    """素材名字（asset_label）；地毯素材加 rug.LABEL_SUFFIX。row 带 status、plan_json、axis。"""
+    from . import rug  # 地毯模块依赖本模块，放到用时再导入
+
+    label = asset_label(asset_id, loads(row["plan_json"], {}) or {}, row["axis"])
+    return label + rug.LABEL_SUFFIX if row["status"] == rug.RUG_STATUS else label
+
+
 def asset(ctx: Ctx, asset_id: str) -> str:
-    """素材「IMG00123_三伙伴开怀大笑」。"""
-    return asset_label_of(ctx, asset_id)
+    """素材「IMG00123_三伙伴开怀大笑」；地毯款「IMG00200_三伙伴开怀大笑（地毯）」。"""
+    row = ctx.db.q1(
+        "SELECT a.status, v.plan_json, v.axis FROM assets a"
+        " LEFT JOIN variants v ON v.variant_id = a.variant_id WHERE a.asset_id = ?",
+        (asset_id,),
+    )
+    if not row:
+        return asset_id
+    return _asset_named(asset_id, row)
 
 
 def assets(ctx: Ctx, asset_ids: list[str]) -> dict[str, dict[str, str | None]]:
@@ -68,7 +84,7 @@ def assets(ctx: Ctx, asset_ids: list[str]) -> dict[str, dict[str, str | None]]:
     seeds: dict[str, str] = {}
     for chunk in _chunks(ids):
         rows = ctx.db.q(
-            "SELECT a.asset_id, v.plan_json, v.axis, f.seed_id FROM assets a"
+            "SELECT a.asset_id, a.status, v.plan_json, v.axis, f.seed_id FROM assets a"
             " LEFT JOIN variants v ON v.variant_id = a.variant_id"
             " LEFT JOIN families f ON f.family_id = v.family_id"
             " AND f.family_version = v.family_version"
@@ -80,9 +96,7 @@ def assets(ctx: Ctx, asset_ids: list[str]) -> dict[str, dict[str, str | None]]:
             if seed_id and seed_id not in seeds:
                 seeds[seed_id] = task_label(ctx, seed_id)
             out[row["asset_id"]] = {
-                "label": asset_label(
-                    row["asset_id"], loads(row["plan_json"], {}) or {}, row["axis"]
-                ),
+                "label": _asset_named(row["asset_id"], row),
                 "task": seeds.get(seed_id) if seed_id else None,
             }
     return out

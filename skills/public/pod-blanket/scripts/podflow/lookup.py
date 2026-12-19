@@ -9,6 +9,8 @@
   任务卡：状态、出图 / 待选 / 选中 / 套图数、上传人，已上架的款各一行（货号、动销），候选表。套图、批次转到素材、任务。
 - 入口：频道拦截单聊里的裸编号（`podctl lookup <编号> --card`，回复这张卡）；人设用 `--to-me`，发给沙箱里发消息的人
   （DEERFLOW_CHANNEL_USER_ID）。
+- 地毯（2026-12-18，feature-plans/pod-rug）：地毯货号（地毯店前缀，如 DTA0001）照样认，货号卡标「品类：地毯」、规格图写
+  「地毯规格图暂不支持」，套图是地毯素材的那一套；素材卡里原图和它扩出来的地毯款互相写一句。
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from . import images, labels, listed_table, notify, pattern_jpg, scenes, size_packs, stores, trace
+from . import images, labels, listed_table, notify, pattern_jpg, rug, scenes, size_packs, stores, trace
 from .context import Ctx
 from .util import clip, loads
 
@@ -192,8 +194,10 @@ def sales_brief(ctx: Ctx, item: dict[str, Any]) -> str:
     return "订单没同步"
 
 
-def _pack_line(code: str, pack: dict[str, Any] | None) -> str:
+def _pack_line(code: str, pack: dict[str, Any] | None, *, rug_code: bool = False) -> str:
     state = (pack or {}).get("state")
+    if rug_code or state == size_packs.SKIPPED:
+        return f"- 规格图：{size_packs.RUG_REASON}"
     if state == "ok":
         return f"- 规格图：{size_packs.method_text(pack)}"
     if state in size_packs.PENDING_STATES:
@@ -242,6 +246,7 @@ def product_view(ctx: Ctx, code: str) -> dict[str, Any]:
         return missing(code)
     item = found[0]
     store = _store_label(ctx, item)
+    rug_code = listed_table.category_of(ctx, item) == stores.CATEGORY_RUG
     links: list[tuple[str, str, str]] = []
     head = [f"店：{store}"]
     if item.get("listed_at"):
@@ -252,6 +257,8 @@ def product_view(ctx: Ctx, code: str) -> dict[str, Any]:
     if goods:
         head.append(f"商品 ID {goods}")
     lines = ["- " + "，".join(head)]
+    if rug_code:
+        lines.append(f"- 品类：{stores.CATEGORY_LABELS[stores.CATEGORY_RUG]}")
     if item.get("title"):
         lines.append(f"- 标题：{clip(item['title'], 80)}")
     asset_id = item.get("asset_id")
@@ -263,8 +270,8 @@ def product_view(ctx: Ctx, code: str) -> dict[str, Any]:
     lines += sales_lines(ctx, item)
     lines.append(_pattern_line(item, links))
     pack = item.get("sizes") or size_packs.get(ctx, code)
-    lines.append(_pack_line(code, pack))
-    if (pack or {}).get("state") == "ok" and pack.get("url"):
+    lines.append(_pack_line(code, pack, rug_code=rug_code))
+    if not rug_code and (pack or {}).get("state") == "ok" and pack.get("url"):
         links.append(("规格图案", pack["url"], "default"))
     if asset_id:
         lines.append(_scene_line(ctx, asset_id, links))
@@ -311,6 +318,7 @@ def asset_view(ctx: Ctx, asset_id: str, *, focus: str | None = None) -> dict[str
         f"- 任务：{task or '查不到'}",
         "- 选款：" + {"approved": "选中了", "rejected": "没选中", "needs_changes": "要修改"}.get(decision or "", "还没定"),
     ]
+    lines += _rug_lines(ctx, asset_id)
     stages = {r["store_key"]: r for r in trace.rows(ctx, asset_id)}
     items = {code: (listed_table.rows(ctx, code=code) or [None])[0] for code in listed}
     for listing in listings:
@@ -357,6 +365,18 @@ def asset_view(ctx: Ctx, asset_id: str, *, focus: str | None = None) -> dict[str
         "links": links,
         "_thumb": ("asset", asset_id),
     }
+
+
+def _rug_lines(ctx: Ctx, asset_id: str) -> list[str]:
+    """素材卡上原图和地毯款互相指一句：地毯素材写它从哪张原图扩出来的，原图写它扩出来的地毯款（撤掉了的注明）。"""
+    if rug.is_rug_asset(ctx, asset_id):
+        source = rug.source_of(ctx, asset_id)
+        return [f"- 品类：地毯（从 {labels.asset(ctx, source)} 扩成 2:3）"] if source else ["- 品类：地毯"]
+    made = rug.rug_asset_of(ctx, asset_id)
+    if not made:
+        return []
+    revoked = _one(ctx, "SELECT human_decision FROM assets WHERE asset_id = ?", made) == "rejected"
+    return [f"- 地毯款：{labels.asset(ctx, made)}" + ("（已撤掉）" if revoked else f"（发 {made} 看）")]
 
 
 def task_view(ctx: Ctx, seed_id: str, *, via: str | None = None) -> dict[str, Any]:
