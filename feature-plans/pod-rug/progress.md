@@ -1,6 +1,6 @@
 # 进度：POD 地毯（pod-rug）
 
-[Last Updated: 2026-12-19]
+[Last Updated: 2026-12-21]
 
 ## 当前阶段
 
@@ -24,9 +24,15 @@
   - **顺序改了一处**：原计划先改线上配置再合 PR，实施时发现旧代码不认识店铺的 `category`，会把地毯店当毛毯店往所有毛毯候选表里加列，所以先合 PR #3（`05606f33`）、22:30 主目录 `git pull --ff-only`，再改配置。
   - 22:31 网关热重载正常；22:3x 第一条 podctl 建好新表；`podflow.yaml` 加 6 家地毯店、`preset_rug`，22:42 打开 `rug.enabled`、6 家进 `temu.auto.stores`、`day_blocks: 220`；人设 22:58 整份重装（`test_fork_personas.py` 2 过）。
   - 读回：`doctor` 90 项 0 错误（9 个 warn 是老的），地毯 9 项全 ok（含 mooya 店铺行两边一致）；`rug status` enabled / ready；`table status` 的 `candidates.rug` 没有错误。备份与回退见 `.pod-temu-NOTE.md` 12-19 一节。
+- 2026-12-21 用户报「12-21 上传的图没有地毯表」：
+  - 现场：11:43–11:49 传的 38 个任务都记成了要地毯表，但只有 4 个建出了表；12 个毛毯表已有、地毯表没建，22 个毛毯表本身还没出来。11:44 那一轮在 12:37 建了 4 张；13:02 那一轮在 14:40 补上了其余已有毛毯表的。
+  - 根因：表格同步（一轮 50–80 分钟）里地毯那一步只做一遍，排在 `_add_rows` 之后；新任务的毛毯表多在后面的预留行那一步（`_sync_slot_rows`）才建，地毯表就要等下一轮。三路的测试都没走到这条路：测试配置缺省关着 `table.reserve_rows`，线上没写、缺省开着。
+  - 修：`candidates._sync_locked` 在预留行那一步建了毛毯表、又有能建的地毯表（`rug_tables.creates_due`）时，同一轮再做一遍 `rug_tables.sync` 和 `_sync_names`；回归测试 `test_task_with_only_reserved_rows_gets_its_rug_table_in_the_same_sync`（打开 `table.reserve_rows`，改之前失败）。
+  - 另起 `feature-plans/pod-table-sync-perf/` 排查一轮为什么要 50–80 分钟。
 
 ## 下一步
 
+0. 12-21 的修复（地毯表同一轮建出）合并上线后，看下一轮新任务的毛毯表、地毯表建表时间在同一轮。
 1. 等第一款地毯：新任务（22:46 之后上传）两张表；或老任务点「加地毯表」。勾地毯店后看扩图、地毯款、地毯套图、box 进采集箱。
 2. 每家地毯店各核对一款后，mooya 那边把这家店改 `publish=auto`（生产库，先问人）。
 3. 看 22:43 起那次表格同步跑完的结果（「选中的款」视图版本 3、仪表盘列版本 6、品类列）。
